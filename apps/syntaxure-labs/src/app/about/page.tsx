@@ -37,7 +37,7 @@ interface FounderEntry {
   title: string;
   bio: string;
   image: string;
-  email: string;
+  email?: string;
   location: string;
 }
 
@@ -267,12 +267,14 @@ export default async function AboutPage() {
                     <div className="flex items-center gap-2 text-sm text-[var(--text-secondary)]">
                       <MapPin className="h-4 w-4 opacity-70" /> {f.location}
                     </div>
-                    <a
-                      href={`mailto:${f.email}`}
-                      className="flex items-center gap-2 text-sm text-[var(--text-secondary)] hover:text-cyan-500 transition-colors"
-                    >
-                      <Mail className="h-4 w-4 opacity-70" /> {f.email}
-                    </a>
+                    {f.email && (
+                      <a
+                        href={`mailto:${f.email}`}
+                        className="flex items-center gap-2 text-sm text-[var(--text-secondary)] hover:text-cyan-500 transition-colors"
+                      >
+                        <Mail className="h-4 w-4 opacity-70" /> {f.email}
+                      </a>
+                    )}
                   </div>
                 </div>
               ))}
@@ -426,7 +428,7 @@ const DEFAULT_ABOUT_DATA: AboutData = {
   founders: [
     {
       name: "Jeff Edrick Martinez",
-      title: "CEO & Founder",
+      title: "Founder",
       bio: "Technical founder with 3+ years architecting production systems. Specializes in Next.js, cloud infrastructure, and AI integration for high-growth SaaS, e-commerce, and enterprise clients. Top 1% Developer Worldwide on CodersRank.",
       image: "/team/jeff.webp",
       email: "jeffmartinez@syntaxure.dev",
@@ -434,57 +436,99 @@ const DEFAULT_ABOUT_DATA: AboutData = {
     },
     {
       name: "Lou Vincent Baroro",
-      title: "CTO & Co-Founder",
-      bio: "Engineering leader specializing in scalable system architecture and artificial intelligence. Expert in designing high-performance cloud infrastructure, intelligent AI engines, and enterprise-grade platforms.",
+      title: "Co-founder & Lead Developer",
+      bio: "Engineering leader specializing in scalable system architecture and artificial intelligence. Designs high-performance cloud infrastructure, intelligent AI engines, and enterprise-grade platforms.",
       image: "/team/lou.webp",
       email: "loubaroro@syntaxure.dev",
       location: "Iloilo City, Philippines",
     },
     {
       name: "Hazel Dato-on",
-      title: "COO | Head of Operations",
+      title: "Operations Lead",
       bio: "Operations leader driving organizational efficiency and cross-functional coordination. Manages business processes, client relationships, and project delivery workflows to keep Syntaxure Labs running at scale.",
       image: "/team/hazel.webp",
       email: "hazeldato-on@isufst.edu.ph",
       location: "Iloilo City, Philippines",
     },
     {
+      name: "Katherine Bicodo",
+      title: "Treasurer",
+      bio: "Oversees company finances, budgeting, and financial reporting to keep Syntaxure Labs accountable, compliant, and sustainable.",
+      image: "/team/katherine.webp",
+      location: "Iloilo City, Philippines",
+    },
+    {
       name: "Karl Calimotan",
-      title: "CPO | UI/UX Architect",
+      title: "Product & UX Lead",
       bio: "Product and design leader shaping user experiences across Syntaxure Labs platforms. Combines UI/UX architecture with applied AI to craft intuitive, high-performance interfaces for enterprise and SaaS products.",
       image: "/team/karl.webp",
       email: "karlcalimotan@isufst.edu.ph",
+      location: "Iloilo City, Philippines",
+    },
+    {
+      name: "Mary Charlyn Aguirre",
+      title: "Project Manager",
+      bio: "Coordinates timelines, deliverables, and cross-functional workflows to keep every Syntaxure Labs engagement on track.",
+      image: "/team/mary-charlyn.webp",
+      location: "Iloilo City, Philippines",
+    },
+    {
+      name: "Ana Marie Calanao",
+      title: "Secretary",
+      bio: "Maintains official records, documentation, and organizational coordination for the team and its engagements.",
+      image: "/team/ana-marie.webp",
       location: "Iloilo City, Philippines",
     },
   ],
   team: [
     {
       name: "Jeff Edrick Martinez",
-      title: "Chief Executive Officer",
-      role: "CEO",
+      title: "Founder",
+      role: "Founder",
       bio: "Visionary leader driving the company strategy, systems architecture, and growth.",
       image: "/team/jeff.webp",
     },
     {
       name: "Lou Vincent Baroro",
-      title: "Chief Technology Officer",
-      role: "CTO",
+      title: "Co-founder & Lead Developer",
+      role: "Co-founder",
       bio: "Leading technical vision, AI infrastructure, and engineering excellence.",
       image: "/team/lou.webp",
     },
     {
       name: "Hazel Dato-on",
-      title: "Chief Operating Officer",
-      role: "COO",
+      title: "Operations Lead",
+      role: "Operations",
       bio: "Managing operations, client relationships, and project delivery across all engagements.",
       image: "/team/hazel.webp",
     },
     {
+      name: "Katherine Bicodo",
+      title: "Treasurer",
+      role: "Finance",
+      bio: "Overseeing finances, budgeting, and financial reporting for the company.",
+      image: "/team/katherine.webp",
+    },
+    {
       name: "Karl Calimotan",
-      title: "Chief Product Officer",
-      role: "CPO",
+      title: "Product & UX Lead",
+      role: "Product",
       bio: "Shaping product direction and UI/UX architecture across all Syntaxure platforms.",
       image: "/team/karl.webp",
+    },
+    {
+      name: "Mary Charlyn Aguirre",
+      title: "Project Manager",
+      role: "Project Management",
+      bio: "Coordinating timelines, deliverables, and team workflows across engagements.",
+      image: "/team/mary-charlyn.webp",
+    },
+    {
+      name: "Ana Marie Calanao",
+      title: "Secretary",
+      role: "Administration",
+      bio: "Maintaining official records, documentation, and organizational coordination.",
+      image: "/team/ana-marie.webp",
     },
   ],
   techStack: {
