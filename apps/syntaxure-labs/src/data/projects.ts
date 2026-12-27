@@ -40,6 +40,58 @@ export interface Project {
 
 export const projects: Project[] = [
   {
+    id: "teeline",
+    slug: "teeline",
+    title: "TeeLine Golf: Tournament Operations Platform",
+    client: "Iloilo Golf and Country Club",
+    category: "Golf Tournament Operations Platform",
+    tagline:
+      "Run a golf tournament from entries to results from one desk — handicap-aware draws, published pairings, live scorecards, and real-time leaderboards.",
+    description:
+      "A production tournament operations platform for golf clubs, covering the full event lifecycle: player records, NGAP handicap imports, registration, rule-driven draws, published pairings, live scorecards, and public leaderboards. First deployed for the 24th Bamboo Tee at Iloilo Golf and Country Club with 327 entries across four playing days and zero downtime.",
+    challenge:
+      "Golf committees run events across paper entry sheets, spreadsheets, and manual draws. Routing every player to the right category, tee, flight, group, and start slot — then absorbing late field changes without breaking a published draw — is slow and error-prone. On event day, hundreds of players and guests expect pairings, scorecards, and a leaderboard that stay fast and available while private player data stays private.",
+    solution:
+      "We built a full-stack Next.js 16 and Supabase platform around a pure, tested routing engine that assigns each player to a category, tee, flight, group, and start slot. Organizers review, lock, override, and publish the draw; public pairings, live scorecards, and timed result releases read from frozen snapshots behind PostgreSQL row-level security. The platform also includes printable start sheets and scorecards, a clubhouse display, a staff scoring app for marshals and tabulators, a player concern assistant, and a companion operations workspace — backed by versioned database migrations and automated tests covering the draw, handicap math, and publish boundary.",
+    results: [
+      { metric: "Entries on Live Event", value: "327" },
+      { metric: "Downtime", value: "0" },
+      { metric: "Public Scorecard Views", value: "20,641" },
+    ],
+    technologies: [
+      "Next.js 16",
+      "React 19",
+      "TypeScript",
+      "Supabase",
+      "PostgreSQL",
+      "Tailwind CSS v4",
+      "GSAP",
+      "Vercel",
+    ],
+    services: [
+      "Custom Development",
+      "Platform Architecture",
+      "Cloud Hosting & Domain",
+      "Live Event Operations",
+      "AI Integration",
+      "SEO Optimization",
+      "CI/CD Pipeline",
+    ],
+    image: "/work/teeline-hero.png",
+    gallery: [
+      {
+        url: "/work/teeline-events.png",
+        alt: "TeeLine Golf events archive showing the completed 24th Bamboo Tee",
+      },
+      {
+        url: "/work/teeline-results.png",
+        alt: "TeeLine Golf published results and scorecard filters",
+      },
+    ],
+    publishedSiteUrl: "https://golf.syntaxure.dev/",
+    featured: true,
+  },
+  {
     id: "mdm-events",
     slug: "mdm-events",
     title: "MDM Events Management Platform",
