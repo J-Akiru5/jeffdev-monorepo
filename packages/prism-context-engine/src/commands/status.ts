@@ -125,8 +125,8 @@ export async function status(options: StatusOptions = {}): Promise<void> {
   row(
     "Auth:",
     opts.token
-      ? chalk.green(`✓ Authenticated (${opts.token.slice(0, 14)}...)`)
-      : chalk.yellow("Not authenticated — run `prism login`"),
+      ? chalk.green("✓ configured")
+      : chalk.yellow("Not configured — run `prism login`"),
   );
   row(
     "Project:",

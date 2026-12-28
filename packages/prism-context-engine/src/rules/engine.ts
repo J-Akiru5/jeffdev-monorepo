@@ -20,10 +20,73 @@ const DEFAULT_EXTENSIONS = [
   ".html",
   ".vue",
   ".svelte",
+  ".py",
+  ".rb",
+  ".php",
+  ".go",
+  ".rs",
+  ".java",
+  ".kt",
+  ".kts",
+  ".swift",
+  ".dart",
+  ".cs",
+  ".c",
+  ".h",
+  ".cpp",
+  ".hpp",
+  ".sh",
+  ".bash",
+  ".sql",
+  ".graphql",
+  ".gql",
+  ".prisma",
 ];
 
 function escapeRegex(value: string): string {
   return value.replace(/[.*+?^${}()|[\]\\]/g, "\\$&");
+}
+
+/**
+ * Whether a file matches a rule's `extensions` list. Supports compound
+ * extensions (`.test.ts` matches `foo.test.ts`, not `foo.ts`) and simple
+ * globs (`*.test.ts`). Matching is case-insensitive and path-separator
+ * agnostic.
+ */
+export function fileMatchesExtensions(
+  filePath: string,
+  extensions: string[],
+): boolean {
+  const normalizedPath = filePath.replace(/\\/g, "/").toLowerCase();
+  return extensions.some((raw) => {
+    let ext = raw.trim().toLowerCase();
+    if (!ext) return false;
+    if (!ext.startsWith(".") && !ext.startsWith("*") && !ext.startsWith("?")) {
+      ext = `.${ext}`;
+    }
+    if (ext.includes("*") || ext.includes("?")) {
+      const regexSource =
+        "^" +
+        escapeRegex(ext)
+          .replace(/\\\*/g, ".*")
+          .replace(/\\\?/g, ".") +
+        "$";
+      return new RegExp(regexSource).test(normalizedPath);
+    }
+    return normalizedPath.endsWith(ext);
+  });
+}
+
+/** Base extension used for directory walking (`*.test.ts` → `.ts`).
+ *  Returns null for wildcard-only extensions with no literal suffix so the
+ *  caller can fall back to the default extension set. */
+function baseExtension(ext: string): string | null {
+  const lowered = ext.trim().toLowerCase();
+  if (!lowered) return null;
+  const match = /(\.[a-z0-9]+)$/.exec(lowered);
+  if (match) return match[1]!;
+  if (lowered.includes("*") || lowered.includes("?")) return null;
+  return lowered.startsWith(".") ? lowered : `.${lowered}`;
 }
 
 export function applicableExtensions(ruleSet: RuleSet): Set<string> {
@@ -31,7 +94,14 @@ export function applicableExtensions(ruleSet: RuleSet): Set<string> {
   for (const rule of ruleSet.rules) {
     if (!rule.check) continue;
     if (rule.extensions && rule.extensions.length > 0) {
-      for (const ext of rule.extensions) set.add(ext);
+      for (const ext of rule.extensions) {
+        const base = baseExtension(ext);
+        if (base !== null) {
+          set.add(base);
+        } else {
+          for (const fallback of DEFAULT_EXTENSIONS) set.add(fallback);
+        }
+      }
     } else {
       for (const ext of DEFAULT_EXTENSIONS) set.add(ext);
     }
@@ -39,14 +109,161 @@ export function applicableExtensions(ruleSet: RuleSet): Set<string> {
   return set;
 }
 
+/** Evaluates optional include/exclude regexes against the normalized,
+ *  forward-slash path. Invalid regexes fail open (rule skipped) so a
+ *  hand-constructed rule can never crash or block a scan. */
+function pathFiltersAllow(rule: PrismRule, filePath: string): boolean {
+  const normalized = normalizeMatchPath(filePath);
+  if (rule.includePattern) {
+    try {
+      if (!new RegExp(rule.includePattern).test(normalized)) return false;
+    } catch {
+      return false;
+    }
+  }
+  if (rule.excludePattern) {
+    try {
+      if (new RegExp(rule.excludePattern).test(normalized)) return false;
+    } catch {
+      return false;
+    }
+  }
+  return true;
+}
+
 export function isFileApplicable(filePath: string, ruleSet: RuleSet): boolean {
   const ext = extname(filePath).toLowerCase();
-  return applicableExtensions(ruleSet).has(ext);
+  return ruleSet.rules.some((rule) => {
+    if (!rule.check) return false;
+    if (rule.extensions && rule.extensions.length > 0) {
+      return ruleAppliesToPath(rule, filePath);
+    }
+    if (!DEFAULT_EXTENSIONS.includes(ext)) return false;
+    return pathFiltersAllow(rule, filePath);
+  });
+}
+
+function normalizeMatchPath(filePath: string): string {
+  return filePath.replace(/\\/g, "/");
+}
+
+/** Whether a rule applies to a specific file: extension + optional path
+ *  include/exclude regexes. Invalid regexes fail open at scan time (already
+ *  rejected at parse time for loaded rule sets). */
+export function ruleAppliesToPath(
+  rule: PrismRule,
+  filePath: string,
+): boolean {
+  if (
+    rule.extensions &&
+    rule.extensions.length > 0 &&
+    !fileMatchesExtensions(filePath, rule.extensions)
+  ) {
+    return false;
+  }
+  return pathFiltersAllow(rule, filePath);
 }
 
 export function checkFile(filePath: string, ruleSet: RuleSet): Finding[] {
   const content = readFileSync(filePath, "utf8");
   return checkContent(filePath, content, ruleSet);
+}
+
+// ---------------------------------------------------------------------------
+// Inline disable directives. Comment-syntax agnostic: directives are parsed
+// from raw line text, so `//`, `/* ... */`, `{/* ... */}`, `#`, `--`, etc.
+// all work without per-language parsing.
+//
+//   prism-disable-line <ids...>        same line (1-based)
+//   prism-disable-next-line <ids...>   following line
+//   prism-disable-file <ids...>        whole file (first 3 lines only)
+//
+// Ids are whitespace/comma separated and case-sensitive. `*` or `all`
+// disables every rule (keyword matching itself is case-insensitive).
+// ---------------------------------------------------------------------------
+
+const DISABLE_DIRECTIVE_SOURCE = "\\bprism-disable-(next-line|line|file)\\b";
+const DISABLE_FILE_MAX_LINE = 3;
+
+interface DisableSet {
+  all: boolean;
+  rules: Set<string>;
+}
+
+interface FileSuppressions {
+  file: DisableSet;
+  lines: Map<number, DisableSet>;
+}
+
+function emptyDisableSet(): DisableSet {
+  return { all: false, rules: new Set() };
+}
+
+function mergeDirectiveTargets(target: DisableSet, segment: string): void {
+  // Strip common comment closers (`*/`, `*/}`, `-->`) before tokenizing.
+  const cleaned = segment
+    .replace(/\*\/\}/g, " ")
+    .replace(/\*\//g, " ")
+    .replace(/-->/g, " ");
+  for (const token of cleaned.split(/[\s,]+/)) {
+    if (!token) continue;
+    if (token === "*" || token.toLowerCase() === "all") {
+      target.all = true;
+    } else {
+      target.rules.add(token);
+    }
+  }
+}
+
+function buildSuppressions(lines: string[]): FileSuppressions {
+  const file = emptyDisableSet();
+  const lineMap = new Map<number, DisableSet>();
+  const getLineSet = (lineNumber: number): DisableSet => {
+    let set = lineMap.get(lineNumber);
+    if (!set) {
+      set = emptyDisableSet();
+      lineMap.set(lineNumber, set);
+    }
+    return set;
+  };
+
+  for (let i = 0; i < lines.length; i++) {
+    const lineText = lines[i] ?? "";
+    if (!/prism-disable-/i.test(lineText)) continue;
+    const regex = new RegExp(DISABLE_DIRECTIVE_SOURCE, "gi");
+    const matches = [...lineText.matchAll(regex)];
+    for (let j = 0; j < matches.length; j++) {
+      const match = matches[j]!;
+      const kind = (match[1] ?? "").toLowerCase();
+      const start = (match.index ?? 0) + match[0].length;
+      const end =
+        j + 1 < matches.length
+          ? (matches[j + 1]!.index ?? lineText.length)
+          : lineText.length;
+      const segment = lineText.slice(start, end);
+      if (kind === "file") {
+        if (i < DISABLE_FILE_MAX_LINE) {
+          mergeDirectiveTargets(file, segment);
+        }
+      } else if (kind === "next-line") {
+        mergeDirectiveTargets(getLineSet(i + 2), segment);
+      } else if (kind === "line") {
+        mergeDirectiveTargets(getLineSet(i + 1), segment);
+      }
+    }
+  }
+  return { file, lines: lineMap };
+}
+
+function isSuppressed(
+  suppressions: FileSuppressions,
+  finding: Finding,
+): boolean {
+  if (suppressions.file.all || suppressions.file.rules.has(finding.ruleId)) {
+    return true;
+  }
+  const line = suppressions.lines.get(finding.line);
+  return Boolean(line && (line.all || line.rules.has(finding.ruleId)));
 }
 
 export function checkContent(
@@ -56,12 +273,30 @@ export function checkContent(
 ): Finding[] {
   const findings: Finding[] = [];
   const lines = content.split(/\r?\n/);
-  const ext = extname(filePath).toLowerCase();
+  const suppressions = buildSuppressions(lines);
+  if (suppressions.file.all) return findings;
   for (const rule of ruleSet.rules) {
     const check = rule.check;
     if (!check) continue;
-    if (rule.extensions && !rule.extensions.includes(ext)) continue;
-    scanRule(filePath, lines, rule, check, findings);
+    if (suppressions.file.rules.has(rule.id)) continue;
+    let applies = false;
+    try {
+      applies = ruleAppliesToPath(rule, filePath);
+    } catch {
+      applies = false;
+    }
+    if (!applies) continue;
+    const ruleFindings: Finding[] = [];
+    try {
+      scanRule(filePath, lines, rule, check, ruleFindings);
+    } catch {
+      // Hand-constructed rules can carry an uncompilable regex or bad
+      // flags; fail open by skipping that rule and continuing with others.
+      continue;
+    }
+    for (const finding of ruleFindings) {
+      if (!isSuppressed(suppressions, finding)) findings.push(finding);
+    }
   }
   return findings;
 }

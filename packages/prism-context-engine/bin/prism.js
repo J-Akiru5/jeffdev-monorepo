@@ -2,9 +2,9 @@
 
 /**
  * Prism CLI - Entry Point
- * 
- * This is the thin local client that bridges your IDE (Cursor/Windsurf)
- * to Prism Cloud via the MCP protocol.
+ *
+ * Local-first Prism Context Engine CLI: project rules, native agent context
+ * files, hooks, and the local MCP server (plus Prism Cloud commands).
  */
 
 import('../dist/index.js').catch((err) => {

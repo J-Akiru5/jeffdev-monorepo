@@ -5,11 +5,12 @@
  *
  *   prism check <files...>   lint mode — prints findings, exit 1 on blocks
  *   prism check --hook       agent hook mode — reads a Claude Code (or
- *                            Cursor/Antigravity) hook event JSON from stdin
- *                            and dispatches on the event name:
+ *                            Cursor/Antigravity/Codex) hook event JSON from
+ *                            stdin and dispatches on the event name:
  *                              PreToolUse  — reconstruct the PROPOSED content
  *                                            (Write content / Edit old→new /
- *                                            MultiEdit edits in order), check
+ *                                            MultiEdit edits in order /
+ *                                            apply_patch patch hunks), check
  *                                            it, and exit 2 to halt the write
  *                                            before it lands on disk
  *                              PostToolUse — re-check the file read from disk
@@ -40,7 +41,11 @@ import chalk from "chalk";
 import { existsSync, readFileSync, readdirSync, statSync } from "fs";
 import { dirname, extname, join, resolve } from "path";
 import { findRulesPath, loadRuleSet } from "../rules/parse.js";
-import { applicableExtensions, checkContent } from "../rules/engine.js";
+import {
+  applicableExtensions,
+  checkContent,
+  isFileApplicable,
+} from "../rules/engine.js";
 import {
   formatHookClaudeCode,
   formatHookForAgent,
@@ -63,47 +68,32 @@ import {
 import { changedFilesFromTranscript } from "../rules/transcript.js";
 
 const MAX_STDIN_BYTES = 1024 * 1024;
-const HOOK_TOOL_PATTERN = /Write|Edit/i;
-const FILE_EDIT_TOOLS = new Set(["write", "edit", "multiedit"]);
+const HOOK_TOOL_PATTERN = /write|edit|patch|create|replace|notebook/i;
+const SINGLE_FILE_EDIT_TOOLS = new Set([
+  "write",
+  "edit",
+  "multiedit",
+  "notebookedit",
+  "writefile",
+  "editfile",
+  "createfile",
+  "strreplaceeditor",
+]);
+/** Tools that never propose file content. Everything else is attempted
+ *  defensively for PreToolUse (extraction failures simply exit 0). */
+const READ_ONLY_TOOL_PATTERN =
+  /^(?:read|view|bash|shell|grep|rg|ripgrep|glob|list|ls|find|webfetch|websearch|notebookread|todo|task)/i;
 /** Safety bound for the Stop fallback source-dir walk. */
 const STOP_SCAN_FILE_CAP = 500;
 
-interface CheckOptions {
-  rules?: string;
-  hook?: boolean;
-  format?: string;
-}
-
-export interface HookToolInput {
-  file_path?: unknown;
-  content?: unknown;
-  old_string?: unknown;
-  new_string?: unknown;
-  replace_all?: unknown;
-  edits?: unknown;
-}
-
-/**
- * Hook event payloads differ per agent. Claude Code nests the path under
- * tool_input; Cursor sends file_path at the top level (its hooks.json
- * auto-mapping of .claude settings also emits Cursor's shape); Antigravity
- * 2.0 nests it under toolCall.args (camelCase keys). Accepting the superset
- * keeps the Claude Code contract byte-identical while making one formatter
- * serve every agent.
- */
-export interface HookEvent {
-  tool_name?: unknown;
-  hook_event_name?: unknown;
-  hookEventName?: unknown;
-  tool_input?: HookToolInput;
-  file_path?: unknown;
-  filePath?: unknown;
-  cwd?: unknown;
-  transcript_path?: unknown;
-  stop_hook_active?: unknown;
-  toolCall?: { name?: unknown; args?: Record<string, unknown> };
-}
-
+const PATH_KEYS = [
+  "file_path",
+  "filePath",
+  "path",
+  "target_file",
+  "targetFile",
+  "file",
+] as const;
 /** Path keys Antigravity's file-edit tools may use inside toolCall.args.
  *  The docs' own payload examples use PascalCase keys (e.g. DirectoryPath
  *  for list_dir), so both casings are accepted defensively. */
@@ -114,34 +104,197 @@ const TOOL_CALL_PATH_KEYS = [
   "path",
   "file",
 ] as const;
+const CONTENT_KEYS = [
+  "content",
+  "contents",
+  "text",
+  "file_text",
+  "new_content",
+] as const;
+const OLD_STRING_KEYS = [
+  "old_string",
+  "oldString",
+  "old_str",
+  "oldText",
+  "old_text",
+  "search",
+] as const;
+const NEW_STRING_KEYS = [
+  "new_string",
+  "newString",
+  "new_str",
+  "newText",
+  "new_text",
+  "replace",
+] as const;
+const REPLACE_ALL_KEYS = ["replace_all", "replaceAll"] as const;
+const PATCH_TEXT_KEYS = ["command", "patch", "input", "text"] as const;
+const INPUT_SIGNAL_KEYS: readonly string[] = [
+  ...PATH_KEYS,
+  ...CONTENT_KEYS,
+  ...OLD_STRING_KEYS,
+  ...NEW_STRING_KEYS,
+  ...REPLACE_ALL_KEYS,
+  "edits",
+  "command",
+  "patch",
+  "input",
+];
 
-export function extractFilePath(event: HookEvent): string | null {
-  const nested = event.tool_input?.file_path;
-  if (typeof nested === "string" && nested.length > 0) return nested;
-  if (typeof event.file_path === "string" && event.file_path.length > 0)
-    return event.file_path;
-  if (typeof event.filePath === "string" && event.filePath.length > 0)
-    return event.filePath;
-  const args = event.toolCall?.args;
-  if (args && typeof args === "object") {
-    for (const key of TOOL_CALL_PATH_KEYS) {
-      const value = args[key];
-      if (typeof value === "string" && value.length > 0) return value;
-    }
+interface CheckOptions {
+  rules?: string;
+  hook?: boolean;
+  format?: string;
+  json?: boolean;
+}
+
+export interface HookToolInput {
+  file_path?: unknown;
+  filePath?: unknown;
+  path?: unknown;
+  target_file?: unknown;
+  targetFile?: unknown;
+  file?: unknown;
+  content?: unknown;
+  contents?: unknown;
+  text?: unknown;
+  file_text?: unknown;
+  new_content?: unknown;
+  old_string?: unknown;
+  oldString?: unknown;
+  old_str?: unknown;
+  oldText?: unknown;
+  old_text?: unknown;
+  search?: unknown;
+  new_string?: unknown;
+  newString?: unknown;
+  new_str?: unknown;
+  newText?: unknown;
+  new_text?: unknown;
+  replace?: unknown;
+  replace_all?: unknown;
+  replaceAll?: unknown;
+  edits?: unknown;
+  command?: unknown;
+  patch?: unknown;
+  input?: unknown;
+}
+
+/**
+ * Hook event payloads differ per agent. Claude Code nests the path under
+ * tool_input; Cursor sends file_path at the top level (its hooks.json
+ * auto-mapping of .claude settings also emits Cursor's shape); Antigravity
+ * 2.0 nests it under toolCall.args (camelCase keys); Codex sends apply_patch
+ * with the patch text in tool_input.command (or tool_input itself as a
+ * string). Accepting the superset keeps the Claude Code contract
+ * byte-identical while making one formatter serve every agent.
+ */
+export interface HookEvent {
+  tool_name?: unknown;
+  hook_event_name?: unknown;
+  hookEventName?: unknown;
+  tool_input?: HookToolInput | string;
+  file_path?: unknown;
+  filePath?: unknown;
+  path?: unknown;
+  target_file?: unknown;
+  targetFile?: unknown;
+  file?: unknown;
+  content?: unknown;
+  contents?: unknown;
+  text?: unknown;
+  file_text?: unknown;
+  new_content?: unknown;
+  old_string?: unknown;
+  oldString?: unknown;
+  old_str?: unknown;
+  oldText?: unknown;
+  old_text?: unknown;
+  search?: unknown;
+  new_string?: unknown;
+  newString?: unknown;
+  new_str?: unknown;
+  newText?: unknown;
+  new_text?: unknown;
+  replace?: unknown;
+  replace_all?: unknown;
+  replaceAll?: unknown;
+  edits?: unknown;
+  command?: unknown;
+  patch?: unknown;
+  input?: unknown;
+  cwd?: unknown;
+  workspace_roots?: unknown;
+  project_dir?: unknown;
+  projectDir?: unknown;
+  root?: unknown;
+  transcript_path?: unknown;
+  stop_hook_active?: unknown;
+  toolCall?: { name?: unknown; args?: Record<string, unknown> };
+}
+
+function objectRecord(value: unknown): Record<string, unknown> | null {
+  if (!value || typeof value !== "object" || Array.isArray(value)) return null;
+  return value as Record<string, unknown>;
+}
+
+function firstNonEmptyString(
+  value: unknown,
+  keys: readonly string[],
+): string | null {
+  const record = objectRecord(value);
+  if (!record) return null;
+  for (const key of keys) {
+    const field = record[key];
+    if (typeof field === "string" && field.length > 0) return field;
   }
   return null;
 }
 
+export function extractFilePath(event: HookEvent): string | null {
+  // Precedence: nested tool_input, then top-level aliases, then toolCall.args.
+  return (
+    firstNonEmptyString(event.tool_input, PATH_KEYS) ??
+    firstNonEmptyString(event, PATH_KEYS) ??
+    firstNonEmptyString(event.toolCall?.args, TOOL_CALL_PATH_KEYS)
+  );
+}
+
 function extractToolName(event: HookEvent): string | null {
-  if (typeof event.tool_name === "string") return event.tool_name;
-  if (typeof event.hook_event_name === "string")
-    return event.hook_event_name;
+  if (typeof event.tool_name === "string" && event.tool_name.length > 0)
+    return event.tool_name;
+  if (
+    typeof event.toolCall?.name === "string" &&
+    event.toolCall.name.length > 0
+  )
+    return event.toolCall.name;
   return null;
 }
 
 export function extractHookEventName(event: HookEvent): string | null {
   if (typeof event.hook_event_name === "string") return event.hook_event_name;
   if (typeof event.hookEventName === "string") return event.hookEventName;
+  return null;
+}
+
+/**
+ * Working directory for an event. Minimal agent payloads differ: Claude
+ * nests `cwd`, some send `workspace_roots` (first string wins), others use
+ * project-dir / root keys.
+ */
+export function extractCwd(event: HookEvent): string | null {
+  if (typeof event.cwd === "string" && event.cwd.length > 0) return event.cwd;
+  const roots = event.workspace_roots;
+  if (Array.isArray(roots)) {
+    for (const root of roots) {
+      if (typeof root === "string" && root.length > 0) return root;
+    }
+  } else if (typeof roots === "string" && roots.length > 0) {
+    return roots;
+  }
+  for (const value of [event.project_dir, event.projectDir, event.root]) {
+    if (typeof value === "string" && value.length > 0) return value;
+  }
   return null;
 }
 
@@ -170,11 +323,101 @@ export type ProposedExtraction =
   | { ok: true; content: string }
   | { ok: false; reason: string };
 
+export interface ProposedEdit {
+  filePath: string;
+  content: string;
+  /** Present only for apply_patch Delete File entries (nothing to lint). */
+  deleted?: boolean;
+}
+
+export type ProposedEditsExtraction =
+  | { ok: true; edits: ProposedEdit[] }
+  | { ok: false; reason: string };
+
+interface StringField {
+  found: boolean;
+  value: string;
+}
+
+function inputSources(event: HookEvent): Record<string, unknown>[] {
+  const sources: Record<string, unknown>[] = [];
+  const toolInput = objectRecord(event.tool_input);
+  if (toolInput) sources.push(toolInput);
+  const args = objectRecord(event.toolCall?.args);
+  if (args) sources.push(args);
+  sources.push(event as unknown as Record<string, unknown>);
+  return sources;
+}
+
+function findFirstString(
+  sources: Record<string, unknown>[],
+  keys: readonly string[],
+): StringField {
+  for (const source of sources) {
+    for (const key of keys) {
+      const value = source[key];
+      if (typeof value === "string") return { found: true, value };
+    }
+  }
+  return { found: false, value: "" };
+}
+
+function findFirstArray(
+  sources: Record<string, unknown>[],
+  keys: readonly string[],
+): unknown[] | null {
+  for (const source of sources) {
+    for (const key of keys) {
+      const value = source[key];
+      if (Array.isArray(value)) return value;
+    }
+  }
+  return null;
+}
+
+function findFirstBoolean(
+  sources: Record<string, unknown>[],
+  keys: readonly string[],
+): boolean {
+  for (const source of sources) {
+    for (const key of keys) {
+      const value = source[key];
+      if (typeof value === "boolean") return value;
+    }
+  }
+  return false;
+}
+
+function hasRecognizedTopLevelInput(event: HookEvent): boolean {
+  const top = event as unknown as Record<string, unknown>;
+  for (const key of INPUT_SIGNAL_KEYS) {
+    const value = top[key];
+    if (typeof value === "string" || Array.isArray(value)) return true;
+    if (
+      typeof value === "boolean" &&
+      (key === "replace_all" || key === "replaceAll")
+    )
+      return true;
+  }
+  return false;
+}
+
+function hasAnyInput(event: HookEvent): boolean {
+  if (event.tool_input !== undefined && event.tool_input !== null) return true;
+  if (objectRecord(event.toolCall?.args)) return true;
+  return hasRecognizedTopLevelInput(event);
+}
+
+function resolveForFs(filePath: string, cwd: string | null): string {
+  return cwd ? resolve(cwd, filePath) : resolve(filePath);
+}
+
 /**
  * Reconstruct the content a PreToolUse event is about to write:
- *  - Write      → tool_input.content (no disk read; the file may not exist)
- *  - Edit       → read current contents, apply old_string → new_string
+ *  - Write      → content (or aliases) without reading the target file
+ *  - Edit       → read current contents, apply old→new (alias fields)
  *  - MultiEdit  → read current contents, apply edits[] in order
+ *  - apply_patch → parse patch text (single or multi-file)
  * Every ambiguous or unreadable case returns a reason instead of guessing;
  * the caller logs it and fails open (exit 0).
  */
@@ -182,27 +425,74 @@ export function extractProposedContent(
   event: HookEvent,
   readFile: (path: string) => string = (path) => readFileSync(path, "utf8"),
 ): ProposedExtraction {
-  const input = event.tool_input;
-  if (!input || typeof input !== "object") {
+  if (isPatchEvent(event)) {
+    const patch = extractPatchEdits(event, readFile);
+    if (!patch.ok) return patch;
+    if (patch.edits.length === 0) {
+      return { ok: false, reason: "no-proposed-content" };
+    }
+    const target = extractFilePath(event);
+    const match = target
+      ? patch.edits.find(
+          (edit) =>
+            edit.filePath === target ||
+            edit.filePath.replace(/\\/g, "/") === target.replace(/\\/g, "/"),
+        )
+      : undefined;
+    return { ok: true, content: (match ?? patch.edits[0]!).content };
+  }
+  return extractSingleProposedContent(event, readFile);
+}
+
+/**
+ * Reconstruct every file edit a PreToolUse event proposes. For apply_patch
+ * this can be multiple files; for single-file shapes it wraps the same
+ * extraction as extractProposedContent.
+ */
+export function extractProposedEdits(
+  event: HookEvent,
+  readFile: (path: string) => string = (path) => readFileSync(path, "utf8"),
+): ProposedEditsExtraction {
+  if (isPatchEvent(event)) return extractPatchEdits(event, readFile);
+  const extraction = extractSingleProposedContent(event, readFile);
+  if (!extraction.ok) return extraction;
+  const filePath = extractFilePath(event);
+  if (!filePath) return { ok: false, reason: "missing-file-path" };
+  return { ok: true, edits: [{ filePath, content: extraction.content }] };
+}
+
+function extractSingleProposedContent(
+  event: HookEvent,
+  readFile: (path: string) => string,
+): ProposedExtraction {
+  if (!hasAnyInput(event)) {
     return { ok: false, reason: "missing-tool-input" };
   }
   const filePath = extractFilePath(event);
   if (!filePath) return { ok: false, reason: "missing-file-path" };
 
+  const sources = inputSources(event);
+  const cwd = extractCwd(event);
+  // Preserve the original path for callers/tests when no cwd is present;
+  // resolve relative to the event cwd when the agent supplies one.
+  const readPath = cwd ? resolve(cwd, filePath) : filePath;
+
   // Write: proposed content is in the payload — never read the target.
-  if (typeof input.content === "string") {
-    return { ok: true, content: input.content };
+  const contentField = findFirstString(sources, CONTENT_KEYS);
+  if (contentField.found) {
+    return { ok: true, content: contentField.value };
   }
 
   // MultiEdit: edits[] applied in order against the current file contents.
-  if (Array.isArray(input.edits)) {
+  const edits = findFirstArray(sources, ["edits"]);
+  if (edits) {
     let content: string;
     try {
-      content = readFile(filePath);
+      content = readFile(readPath);
     } catch {
       return { ok: false, reason: "file-unreadable" };
     }
-    for (const rawEdit of input.edits) {
+    for (const rawEdit of edits) {
       const applied = applyEdit(content, rawEdit);
       if (!applied.ok) return applied;
       content = applied.content;
@@ -210,51 +500,554 @@ export function extractProposedContent(
     return { ok: true, content };
   }
 
-  // Edit: single old_string → new_string against the current contents.
-  if (
-    typeof input.old_string === "string" ||
-    typeof input.new_string === "string"
-  ) {
+  // Edit: single old → new against the current contents.
+  const oldField = findFirstString(sources, OLD_STRING_KEYS);
+  const newField = findFirstString(sources, NEW_STRING_KEYS);
+  if (oldField.found || newField.found) {
     let content: string;
     try {
-      content = readFile(filePath);
+      content = readFile(readPath);
     } catch {
       return { ok: false, reason: "file-unreadable" };
     }
-    return applyEdit(content, input);
+    return applyEditFields(
+      content,
+      oldField,
+      newField,
+      findFirstBoolean(sources, REPLACE_ALL_KEYS),
+    );
   }
 
   return { ok: false, reason: "no-proposed-content" };
 }
 
 function applyEdit(content: string, rawEdit: unknown): ProposedExtraction {
-  if (!rawEdit || typeof rawEdit !== "object" || Array.isArray(rawEdit)) {
+  const edit = objectRecord(rawEdit);
+  if (!edit) {
     return { ok: false, reason: "malformed-edit" };
   }
-  const edit = rawEdit as HookToolInput;
-  if (
-    typeof edit.old_string !== "string" ||
-    typeof edit.new_string !== "string"
-  ) {
+  const oldField = findFirstString([edit], OLD_STRING_KEYS);
+  const newField = findFirstString([edit], NEW_STRING_KEYS);
+  if (!oldField.found || !newField.found) {
     return { ok: false, reason: "malformed-edit" };
   }
-  if (edit.old_string === "") return { ok: false, reason: "empty-old-string" };
-  const index = content.indexOf(edit.old_string);
+  return applyEditFields(
+    content,
+    oldField,
+    newField,
+    findFirstBoolean([edit], REPLACE_ALL_KEYS),
+  );
+}
+
+function applyEditFields(
+  content: string,
+  oldField: StringField,
+  newField: StringField,
+  replaceAll: boolean,
+): ProposedExtraction {
+  if (!oldField.found || !newField.found) {
+    return { ok: false, reason: "malformed-edit" };
+  }
+  const oldString = oldField.value;
+  const newString = newField.value;
+  if (oldString === "") return { ok: false, reason: "empty-old-string" };
+  const index = content.indexOf(oldString);
   if (index === -1) return { ok: false, reason: "old-string-not-found" };
-  if (edit.replace_all === true) {
+  if (replaceAll) {
     return {
       ok: true,
-      content: content.split(edit.old_string).join(edit.new_string),
+      content: content.split(oldString).join(newString),
     };
   }
   return {
     ok: true,
     content:
       content.slice(0, index) +
-      edit.new_string +
-      content.slice(index + edit.old_string.length),
+      newString +
+      content.slice(index + oldString.length),
   };
 }
+
+// ---------------------------------------------------------------------------
+// Codex apply_patch / unified diff support
+// ---------------------------------------------------------------------------
+
+type PatchAction = "add" | "update" | "delete";
+
+interface PatchHunk {
+  oldLines: string[];
+  newLines: string[];
+  anchor?: string;
+}
+
+type ParsedFilePatch =
+  | { action: "add"; filePath: string; content: string }
+  | { action: "delete"; filePath: string }
+  | { action: "update"; filePath: string; hunks: PatchHunk[] };
+
+function normalizeToolName(name: string): string {
+  return name.trim().toLowerCase().replace(/[_-]/g, "");
+}
+
+function isPatchToolName(name: string | null): boolean {
+  if (!name) return false;
+  const normalized = normalizeToolName(name);
+  return normalized === "applypatch" || normalized === "patch";
+}
+
+function extractPatchText(event: HookEvent): string | null {
+  if (typeof event.tool_input === "string") {
+    return event.tool_input.length > 0 ? event.tool_input : null;
+  }
+  const sources: Record<string, unknown>[] = [];
+  const input = objectRecord(event.tool_input);
+  if (input) sources.push(input);
+  const args = objectRecord(event.toolCall?.args);
+  if (args) sources.push(args);
+  sources.push(event as unknown as Record<string, unknown>);
+  for (const source of sources) {
+    for (const key of PATCH_TEXT_KEYS) {
+      const value = source[key];
+      if (typeof value === "string" && value.length > 0) return value;
+    }
+  }
+  return null;
+}
+
+function looksLikeUnifiedDiff(text: string): boolean {
+  return (
+    /(^|\n)@@ -\d+(?:,\d+)? \+\d+(?:,\d+)? @@/.test(text) &&
+    /(^|\n)(--- |\+\+\+ )/.test(text)
+  );
+}
+
+function looksLikeCodexPatch(text: string): boolean {
+  return /\*\*\* (?:Begin Patch|Add File:|Update File:|Delete File:)/.test(
+    text,
+  );
+}
+
+function looksLikePatchText(text: string): boolean {
+  return looksLikeCodexPatch(text) || looksLikeUnifiedDiff(text);
+}
+
+function isPatchEvent(event: HookEvent): boolean {
+  const toolName = extractToolName(event);
+  if (isPatchToolName(toolName)) return true;
+  if (
+    toolName &&
+    SINGLE_FILE_EDIT_TOOLS.has(normalizeToolName(toolName))
+  ) {
+    return false;
+  }
+  const text = extractPatchText(event);
+  return text !== null && looksLikePatchText(text);
+}
+
+function extractPatchEdits(
+  event: HookEvent,
+  readFile: (path: string) => string,
+): ProposedEditsExtraction {
+  const patchText = extractPatchText(event);
+  if (!patchText) return { ok: false, reason: "missing-patch" };
+  const parsed = parsePatchText(patchText);
+  if (!parsed.ok) return parsed;
+  if (parsed.files.length === 0) {
+    return { ok: false, reason: "no-proposed-content" };
+  }
+
+  const cwd = extractCwd(event);
+  const pending = new Map<string, string>();
+  const edits: ProposedEdit[] = [];
+  const pathKey = (p: string) => p.replace(/\\/g, "/");
+
+  for (const file of parsed.files) {
+    if (file.action === "add") {
+      edits.push({ filePath: file.filePath, content: file.content });
+      pending.set(pathKey(file.filePath), file.content);
+      continue;
+    }
+    if (file.action === "delete") {
+      edits.push({ filePath: file.filePath, content: "", deleted: true });
+      pending.delete(pathKey(file.filePath));
+      continue;
+    }
+    const key = pathKey(file.filePath);
+    let content: string;
+    if (pending.has(key)) {
+      content = pending.get(key)!;
+    } else {
+      const readPath = cwd ? resolve(cwd, file.filePath) : file.filePath;
+      try {
+        content = readFile(readPath);
+      } catch {
+        return { ok: false, reason: "file-unreadable" };
+      }
+    }
+    for (const hunk of file.hunks) {
+      const applied = applyPatchHunk(content, hunk);
+      if (!applied.ok) return applied;
+      content = applied.content;
+    }
+    pending.set(key, content);
+    edits.push({ filePath: file.filePath, content });
+  }
+  return { ok: true, edits };
+}
+
+function applyPatchHunk(
+  content: string,
+  hunk: PatchHunk,
+): ProposedExtraction {
+  const oldText = hunk.oldLines.join("\n");
+  const newText = hunk.newLines.join("\n");
+  if (oldText === "") return { ok: false, reason: "empty-old-string" };
+  let normalized = content.replace(/\r\n/g, "\n");
+  let start = 0;
+  if (hunk.anchor) {
+    const anchorIndex = normalized.indexOf(hunk.anchor);
+    if (anchorIndex >= 0) start = anchorIndex;
+  }
+  let index = normalized.indexOf(oldText, start);
+  if (index === -1 && start > 0) index = normalized.indexOf(oldText);
+  if (index === -1) return { ok: false, reason: "old-string-not-found" };
+  normalized =
+    normalized.slice(0, index) +
+    newText +
+    normalized.slice(index + oldText.length);
+  return { ok: true, content: normalized };
+}
+
+function isCodexSectionBoundary(line: string): boolean {
+  const trimmed = line.trim();
+  return (
+    trimmed === "*** End Patch" ||
+    line.startsWith("*** Add File:") ||
+    line.startsWith("*** Update File:") ||
+    line.startsWith("*** Delete File:")
+  );
+}
+
+function parseCodexPatch(
+  text: string,
+): { ok: true; files: ParsedFilePatch[] } | { ok: false; reason: string } {
+  const lines = text.replace(/\r\n/g, "\n").split("\n");
+  const beginIndex = lines.findIndex(
+    (line) => line.trim() === "*** Begin Patch",
+  );
+  if (beginIndex === -1) return { ok: false, reason: "malformed-patch" };
+
+  const files: ParsedFilePatch[] = [];
+  let endFound = false;
+  let i = beginIndex + 1;
+  while (i < lines.length) {
+    const line = lines[i]!;
+    const trimmed = line.trim();
+    if (trimmed === "") {
+      i++;
+      continue;
+    }
+    if (trimmed === "*** End Patch") {
+      endFound = true;
+      i++;
+      break;
+    }
+    if (line.startsWith("*** Add File:")) {
+      const filePath = line.slice("*** Add File:".length).trim();
+      if (!filePath) return { ok: false, reason: "missing-file-path" };
+      i++;
+      const section: string[] = [];
+      while (i < lines.length && !isCodexSectionBoundary(lines[i]!)) {
+        section.push(lines[i]!);
+        i++;
+      }
+      const contentLines: string[] = [];
+      for (const raw of trimTrailingBlankLines(section)) {
+        if (raw.trim() === "*** End of File") continue;
+        if (raw.startsWith("+")) {
+          contentLines.push(raw.slice(1));
+        } else if (raw === "") {
+          contentLines.push("");
+        } else {
+          return { ok: false, reason: "malformed-patch" };
+        }
+      }
+      const content =
+        contentLines.length > 0 ? `${contentLines.join("\n")}\n` : "";
+      files.push({ action: "add", filePath, content });
+      continue;
+    }
+    if (line.startsWith("*** Update File:")) {
+      const filePath = line.slice("*** Update File:".length).trim();
+      if (!filePath) return { ok: false, reason: "missing-file-path" };
+      i++;
+      const section: string[] = [];
+      while (i < lines.length && !isCodexSectionBoundary(lines[i]!)) {
+        section.push(lines[i]!);
+        i++;
+      }
+      const hunksResult = parseCodexUpdateHunks(trimTrailingBlankLines(section));
+      if (!hunksResult.ok) return hunksResult;
+      if (hunksResult.hunks.length === 0) {
+        return { ok: false, reason: "malformed-patch" };
+      }
+      files.push({ action: "update", filePath, hunks: hunksResult.hunks });
+      continue;
+    }
+    if (line.startsWith("*** Delete File:")) {
+      const filePath = line.slice("*** Delete File:".length).trim();
+      if (!filePath) return { ok: false, reason: "missing-file-path" };
+      i++;
+      while (i < lines.length && !isCodexSectionBoundary(lines[i]!)) {
+        const cur = lines[i]!.trim();
+        if (cur !== "" && cur !== "*** End of File") {
+          return { ok: false, reason: "malformed-patch" };
+        }
+        i++;
+      }
+      files.push({ action: "delete", filePath });
+      continue;
+    }
+    if (line.startsWith("*** End of File")) {
+      i++;
+      continue;
+    }
+    return { ok: false, reason: "malformed-patch" };
+  }
+
+  if (!endFound) return { ok: false, reason: "malformed-patch" };
+  return { ok: true, files };
+}
+
+function trimTrailingBlankLines(lines: string[]): string[] {
+  let end = lines.length;
+  while (end > 0 && lines[end - 1] === "") end--;
+  return lines.slice(0, end);
+}
+
+function parseCodexUpdateHunks(
+  lines: string[],
+): { ok: true; hunks: PatchHunk[] } | { ok: false; reason: string } {
+  const hunks: PatchHunk[] = [];
+  let current: PatchHunk | null = null;
+  const flush = () => {
+    if (
+      current &&
+      (current.oldLines.length > 0 || current.newLines.length > 0)
+    ) {
+      hunks.push(current);
+    }
+    current = null;
+  };
+
+  for (const line of lines) {
+    if (line.trim() === "*** End of File") continue;
+    if (line.startsWith("*** Move to:")) continue;
+    if (line.startsWith("@@")) {
+      flush();
+      const anchor = line.slice(2).trim();
+      current = {
+        oldLines: [],
+        newLines: [],
+        ...(anchor ? { anchor } : {}),
+      };
+      continue;
+    }
+    if (!current) {
+      if (
+        line.startsWith(" ") ||
+        line.startsWith("-") ||
+        line.startsWith("+") ||
+        line === ""
+      ) {
+        current = { oldLines: [], newLines: [] };
+      } else {
+        return { ok: false, reason: "malformed-patch" };
+      }
+    }
+    const hunk = current!;
+    if (line.startsWith(" ")) {
+      const body = line.slice(1);
+      hunk.oldLines.push(body);
+      hunk.newLines.push(body);
+    } else if (line.startsWith("-")) {
+      hunk.oldLines.push(line.slice(1));
+    } else if (line.startsWith("+")) {
+      hunk.newLines.push(line.slice(1));
+    } else if (line === "") {
+      hunk.oldLines.push("");
+      hunk.newLines.push("");
+    } else {
+      return { ok: false, reason: "malformed-patch" };
+    }
+  }
+  flush();
+  return { ok: true, hunks };
+}
+
+function stripDiffHeaderPath(raw: string): string {
+  let value = raw.split("\t")[0]!.trim();
+  const spaceTimestamp = value.search(/\s+\d{4}-\d{2}-\d{2}T/);
+  if (spaceTimestamp >= 0) value = value.slice(0, spaceTimestamp).trim();
+  if (value === "/dev/null") return value;
+  if (value.startsWith("a/") || value.startsWith("b/")) {
+    value = value.slice(2);
+  }
+  return value;
+}
+
+function parseUnifiedDiff(
+  text: string,
+): { ok: true; files: ParsedFilePatch[] } | { ok: false; reason: string } {
+  const lines = text.replace(/\r\n/g, "\n").split("\n");
+  const files: ParsedFilePatch[] = [];
+  let i = 0;
+  while (i < lines.length) {
+    const line = lines[i]!;
+    if (!line.startsWith("--- ")) {
+      i++;
+      continue;
+    }
+    const oldHeader = stripDiffHeaderPath(line.slice(4));
+    i++;
+    if (i >= lines.length || !lines[i]!.startsWith("+++ ")) {
+      return { ok: false, reason: "malformed-patch" };
+    }
+    const newHeader = stripDiffHeaderPath(lines[i]!.slice(4));
+    i++;
+    const isNew = oldHeader === "/dev/null";
+    const isDelete = newHeader === "/dev/null";
+    const filePath = isNew ? newHeader : oldHeader;
+    if (!filePath || filePath === "/dev/null") {
+      return { ok: false, reason: "missing-file-path" };
+    }
+
+    const hunks: PatchHunk[] = [];
+    const addedLines: string[] = [];
+    let current: PatchHunk | null = null;
+    while (i < lines.length) {
+      const cur = lines[i]!;
+      if (
+        cur.startsWith("--- ") &&
+        i + 1 < lines.length &&
+        lines[i + 1]!.startsWith("+++ ")
+      ) {
+        break;
+      }
+      if (cur.startsWith("@@")) {
+        if (current) hunks.push(current);
+        current = { oldLines: [], newLines: [] };
+        i++;
+        continue;
+      }
+      if (cur.startsWith("\\ No newline")) {
+        i++;
+        continue;
+      }
+      if (cur.startsWith(" ")) {
+        const body = cur.slice(1);
+        current?.oldLines.push(body);
+        current?.newLines.push(body);
+        i++;
+        continue;
+      }
+      if (cur === "") {
+        current?.oldLines.push("");
+        current?.newLines.push("");
+        i++;
+        continue;
+      }
+      if (cur.startsWith("-")) {
+        current?.oldLines.push(cur.slice(1));
+        i++;
+        continue;
+      }
+      if (cur.startsWith("+")) {
+        const body = cur.slice(1);
+        current?.newLines.push(body);
+        addedLines.push(body);
+        i++;
+        continue;
+      }
+      break;
+    }
+    if (current) hunks.push(current);
+
+    if (isNew) {
+      const content =
+        addedLines.length > 0 ? `${addedLines.join("\n")}\n` : "";
+      files.push({ action: "add", filePath, content });
+    } else if (isDelete) {
+      files.push({ action: "delete", filePath });
+    } else {
+      if (hunks.length === 0) {
+        return { ok: false, reason: "malformed-patch" };
+      }
+      files.push({ action: "update", filePath, hunks });
+    }
+  }
+  if (files.length === 0) return { ok: false, reason: "malformed-patch" };
+  return { ok: true, files };
+}
+
+function parsePatchText(
+  text: string,
+): { ok: true; files: ParsedFilePatch[] } | { ok: false; reason: string } {
+  if (/\*\*\* Begin Patch/.test(text)) return parseCodexPatch(text);
+  if (looksLikeUnifiedDiff(text)) return parseUnifiedDiff(text);
+  return { ok: false, reason: "malformed-patch" };
+}
+
+interface PatchTarget {
+  action: PatchAction;
+  filePath: string;
+}
+
+/** Lightweight path scan for PostToolUse, where the patch has already been
+ *  applied and hunks can no longer be validated against the old contents. */
+function listPatchTargets(event: HookEvent): PatchTarget[] {
+  const text = extractPatchText(event);
+  if (!text) return [];
+  const lines = text.replace(/\r\n/g, "\n").split("\n");
+  const out: PatchTarget[] = [];
+  for (const line of lines) {
+    if (line.startsWith("*** Add File:")) {
+      const filePath = line.slice("*** Add File:".length).trim();
+      if (filePath) out.push({ action: "add", filePath });
+    } else if (line.startsWith("*** Update File:")) {
+      const filePath = line.slice("*** Update File:".length).trim();
+      if (filePath) out.push({ action: "update", filePath });
+    } else if (line.startsWith("*** Delete File:")) {
+      const filePath = line.slice("*** Delete File:".length).trim();
+      if (filePath) out.push({ action: "delete", filePath });
+    }
+  }
+  if (out.length > 0) return out;
+  for (let i = 0; i < lines.length; i++) {
+    const line = lines[i]!;
+    if (
+      line.startsWith("--- ") &&
+      i + 1 < lines.length &&
+      lines[i + 1]!.startsWith("+++ ")
+    ) {
+      const oldPath = stripDiffHeaderPath(line.slice(4));
+      const newPath = stripDiffHeaderPath(lines[i + 1]!.slice(4));
+      i++;
+      if (oldPath === "/dev/null" && newPath && newPath !== "/dev/null") {
+        out.push({ action: "add", filePath: newPath });
+      } else if (newPath === "/dev/null" && oldPath && oldPath !== "/dev/null") {
+        out.push({ action: "delete", filePath: oldPath });
+      } else if (newPath) {
+        out.push({ action: "update", filePath: newPath });
+      }
+    }
+  }
+  return out;
+}
+
+// ---------------------------------------------------------------------------
+// Hook mode
+// ---------------------------------------------------------------------------
 
 export async function check(
   files: string[],
@@ -264,7 +1057,7 @@ export async function check(
     await runHook(options.format);
     return;
   }
-  runStandalone(files, options.rules);
+  runStandalone(files, options.rules, options.json === true);
 }
 
 async function runHook(formatFlag?: string): Promise<void> {
@@ -291,68 +1084,228 @@ async function runHook(formatFlag?: string): Promise<void> {
   }
 }
 
+function isReadOnlyTool(name: string): boolean {
+  return READ_ONLY_TOOL_PATTERN.test(name.trim());
+}
+
 async function runPreToolUse(
   event: HookEvent,
   format: HookFormat,
 ): Promise<void> {
   const toolName = extractToolName(event);
-  if (toolName !== null && !isFileEditTool(toolName)) return;
-
-  const filePath = extractFilePath(event);
-  if (!filePath) return;
+  // Skip clearly read-only tools; every other tool (including the known edit
+  // aliases and unknown tools with reconstructable payloads) is attempted.
+  // Extraction failures below always exit 0.
+  if (toolName !== null && isReadOnlyTool(toolName)) return;
 
   const cwd = extractCwd(event);
+  const singleFilePath = extractFilePath(event);
+  const patchEvent = isPatchEvent(event);
 
-  let rulesPath: string;
-  let ruleSet: RuleSet;
-  try {
-    const found = findRulesPath(dirname(resolve(filePath)));
-    if (!found) {
-      console.error("[prism] check skipped: no .prism/rules.json found");
-      logHookEvent(resolveActivityLogPath(null, cwd), "pre", filePath, "SKIPPED no-rules");
+  // Preserve the existing single-file flow (and activity.log tokens) for
+  // Claude Code Write/Edit/MultiEdit and single-file agent payloads.
+  if (singleFilePath && !patchEvent) {
+    let rulesPath: string;
+    let ruleSet: RuleSet;
+    try {
+      const found = findRulesPath(
+        dirname(resolveForFs(singleFilePath, cwd)),
+      );
+      if (!found) {
+        console.error("[prism] check skipped: no .prism/rules.json found");
+        logHookEvent(
+          resolveActivityLogPath(null, cwd),
+          "pre",
+          singleFilePath,
+          "SKIPPED no-rules",
+        );
+        return;
+      }
+      rulesPath = found;
+      ruleSet = loadRuleSet(rulesPath);
+    } catch (err) {
+      console.error(`[prism] check skipped: ${errorMessage(err)}`);
       return;
     }
-    rulesPath = found;
-    ruleSet = loadRuleSet(rulesPath);
-  } catch (err) {
-    console.error(`[prism] check skipped: ${errorMessage(err)}`);
+
+    const logPath = resolveActivityLogPath(rulesPath, cwd);
+
+    if (!isFileApplicable(singleFilePath, ruleSet)) {
+      logHookEvent(logPath, "pre", singleFilePath, "SKIPPED not-applicable");
+      return;
+    }
+
+    const proposed = extractProposedContent(event);
+    if (!proposed.ok) {
+      logHookEvent(
+        logPath,
+        "pre",
+        singleFilePath,
+        `SKIPPED ${proposed.reason}`,
+      );
+      return;
+    }
+
+    let checkResult: BlockingCheckResult;
+    try {
+      checkResult = await collectBlockingFindings(
+        singleFilePath,
+        proposed.content,
+        ruleSet,
+      );
+    } catch (err) {
+      console.error(`[prism] check skipped: engine error: ${errorMessage(err)}`);
+      logHookEvent(logPath, "pre", singleFilePath, "SKIPPED engine-error");
+      return;
+    }
+
+    if (checkResult.blocks.length === 0) {
+      logHookEvent(
+        logPath,
+        "pre",
+        singleFilePath,
+        cleanResult(checkResult.semanticSkipReason),
+      );
+      return;
+    }
+
+    logHookEvent(
+      logPath,
+      "pre",
+      singleFilePath,
+      blockedResult(checkResult.blocks),
+    );
+    writeHookCorrection(format, singleFilePath, checkResult.blocks);
     return;
   }
 
-  const logPath = resolveActivityLogPath(rulesPath, cwd);
+  if (!patchEvent) return;
 
-  if (!applicableExtensions(ruleSet).has(extname(filePath).toLowerCase())) {
-    logHookEvent(logPath, "pre", filePath, "SKIPPED not-applicable");
+  // apply_patch / multi-file patch flow.
+  const editsResult = extractProposedEdits(event);
+  if (!editsResult.ok) {
+    logPreExtractionFailure(singleFilePath, cwd, editsResult.reason);
     return;
   }
+  if (editsResult.edits.length === 0) return;
 
-  const proposed = extractProposedContent(event);
-  if (!proposed.ok) {
-    logHookEvent(logPath, "pre", filePath, `SKIPPED ${proposed.reason}`);
-    return;
-  }
+  const blockedSections: string[] = [];
+  for (const edit of editsResult.edits) {
+    const filePath = edit.filePath;
+    if (edit.deleted) {
+      logDeletedSkip(filePath, cwd);
+      continue;
+    }
+    let rulesPath: string;
+    let ruleSet: RuleSet;
+    try {
+      const found = findRulesPath(dirname(resolveForFs(filePath, cwd)));
+      if (!found) {
+        console.error("[prism] check skipped: no .prism/rules.json found");
+        logHookEvent(
+          resolveActivityLogPath(null, cwd),
+          "pre",
+          filePath,
+          "SKIPPED no-rules",
+        );
+        continue;
+      }
+      rulesPath = found;
+      ruleSet = loadRuleSet(rulesPath);
+    } catch (err) {
+      console.error(`[prism] check skipped: ${errorMessage(err)}`);
+      continue;
+    }
 
-  let check: BlockingCheckResult;
-  try {
-    check = await collectBlockingFindings(filePath, proposed.content, ruleSet);
-  } catch (err) {
-    console.error(`[prism] check skipped: engine error: ${errorMessage(err)}`);
-    logHookEvent(logPath, "pre", filePath, "SKIPPED engine-error");
-    return;
-  }
+    const logPath = resolveActivityLogPath(rulesPath, cwd);
+    if (!isFileApplicable(filePath, ruleSet)) {
+      logHookEvent(logPath, "pre", filePath, "SKIPPED not-applicable");
+      continue;
+    }
 
-  if (check.blocks.length === 0) {
+    let checkResult: BlockingCheckResult;
+    try {
+      checkResult = await collectBlockingFindings(
+        filePath,
+        edit.content,
+        ruleSet,
+      );
+    } catch (err) {
+      console.error(`[prism] check skipped: engine error: ${errorMessage(err)}`);
+      logHookEvent(logPath, "pre", filePath, "SKIPPED engine-error");
+      continue;
+    }
+
+    if (checkResult.blocks.length === 0) {
+      logHookEvent(
+        logPath,
+        "pre",
+        filePath,
+        cleanResult(checkResult.semanticSkipReason),
+      );
+      continue;
+    }
+
     logHookEvent(
       logPath,
       "pre",
       filePath,
-      cleanResult(check.semanticSkipReason),
+      blockedResult(checkResult.blocks),
     );
-    return;
+    blockedSections.push(renderCorrection(format, filePath, checkResult.blocks));
   }
 
-  logHookEvent(logPath, "pre", filePath, blockedResult(check.blocks));
-  writeHookCorrection(format, filePath, check.blocks);
+  if (blockedSections.length > 0) {
+    process.stderr.write(`${blockedSections.join("\n\n")}\n`);
+    process.exitCode = 2;
+  }
+}
+
+function logDeletedSkip(filePath: string, cwd: string | null): void {
+  try {
+    const found = findRulesPath(dirname(resolveForFs(filePath, cwd)));
+    if (!found) return;
+    const logPath = resolveActivityLogPath(found, cwd);
+    logHookEvent(logPath, "pre", filePath, "SKIPPED deleted");
+  } catch {
+    // fail open — logging only
+  }
+}
+
+function logPreExtractionFailure(
+  filePath: string | null,
+  cwd: string | null,
+  reason: string,
+): void {
+  try {
+    const start = filePath
+      ? dirname(resolveForFs(filePath, cwd))
+      : cwd ?? process.cwd();
+    const found = findRulesPath(start);
+    if (!found) return;
+    const logPath = resolveActivityLogPath(found, cwd);
+    logHookEvent(logPath, "pre", filePath ?? "-", `SKIPPED ${reason}`);
+  } catch {
+    // fail open — logging only
+  }
+}
+
+function shouldConsiderPostEvent(
+  toolName: string | null,
+  eventName: string | null,
+): boolean {
+  if (toolName !== null) {
+    if (isReadOnlyTool(toolName)) return false;
+    return HOOK_TOOL_PATTERN.test(toolName);
+  }
+  if (eventName !== null) {
+    if (isReadOnlyTool(eventName)) return false;
+    if (HOOK_TOOL_PATTERN.test(eventName)) return true;
+    if (/^posttooluse$/i.test(eventName)) return true;
+    return false;
+  }
+  // Legacy payloads had no event name or tool name and defaulted to post.
+  return true;
 }
 
 async function runPostToolUse(
@@ -360,67 +1313,113 @@ async function runPostToolUse(
   format: HookFormat,
 ): Promise<void> {
   const toolName = extractToolName(event);
-  if (toolName !== null && !HOOK_TOOL_PATTERN.test(toolName)) {
-    return;
-  }
-  const filePath = extractFilePath(event);
-  if (!filePath) return;
+  const eventName = extractHookEventName(event);
+  if (!shouldConsiderPostEvent(toolName, eventName)) return;
 
   const cwd = extractCwd(event);
+  const filePath = extractFilePath(event);
+  const patchEvent = isPatchEvent(event);
 
+  if (filePath && !patchEvent) {
+    const section = await checkPostFile(filePath, cwd, format);
+    if (section !== null) writeSection(section);
+    return;
+  }
+
+  if (!patchEvent) return;
+
+  const targets = listPatchTargets(event);
+  const seen = new Set<string>();
+  const files: string[] = [];
+  for (const target of targets) {
+    if (target.action === "delete") continue;
+    const key = resolveForFs(target.filePath, cwd);
+    if (seen.has(key)) continue;
+    seen.add(key);
+    files.push(target.filePath);
+  }
+  if (files.length === 0) return;
+
+  if (files.length === 1) {
+    const section = await checkPostFile(files[0]!, cwd, format);
+    if (section !== null) writeSection(section);
+    return;
+  }
+
+  const sections: string[] = [];
+  for (const file of files) {
+    const section = await checkPostFile(file, cwd, format);
+    if (section !== null) sections.push(section);
+  }
+  if (sections.length > 0) {
+    process.stderr.write(`${sections.join("\n\n")}\n`);
+    process.exitCode = 2;
+  }
+}
+
+async function checkPostFile(
+  filePath: string,
+  cwd: string | null,
+  format: HookFormat,
+): Promise<string | null> {
   let rulesPath: string;
   let ruleSet: RuleSet;
   try {
-    const found = findRulesPath(dirname(resolve(filePath)));
+    const found = findRulesPath(dirname(resolveForFs(filePath, cwd)));
     if (!found) {
       console.error("[prism] check skipped: no .prism/rules.json found");
-      logHookEvent(resolveActivityLogPath(null, cwd), "post", filePath, "SKIPPED no-rules");
-      return;
+      logHookEvent(
+        resolveActivityLogPath(null, cwd),
+        "post",
+        filePath,
+        "SKIPPED no-rules",
+      );
+      return null;
     }
     rulesPath = found;
     ruleSet = loadRuleSet(rulesPath);
   } catch (err) {
     console.error(`[prism] check skipped: ${errorMessage(err)}`);
-    return;
+    return null;
   }
 
   const logPath = resolveActivityLogPath(rulesPath, cwd);
 
-  if (!applicableExtensions(ruleSet).has(extname(filePath).toLowerCase())) {
+  if (!isFileApplicable(filePath, ruleSet)) {
     logHookEvent(logPath, "post", filePath, "SKIPPED not-applicable");
-    return;
+    return null;
   }
 
   let content: string;
   try {
-    content = readFileSync(filePath, "utf8");
+    content = readFileSync(resolveForFs(filePath, cwd), "utf8");
   } catch {
     console.error("[prism] check skipped: edited file is not readable");
     logHookEvent(logPath, "post", filePath, "SKIPPED file-unreadable");
-    return;
+    return null;
   }
 
-  let check: BlockingCheckResult;
+  let checkResult: BlockingCheckResult;
   try {
-    check = await collectBlockingFindings(filePath, content, ruleSet);
+    checkResult = await collectBlockingFindings(filePath, content, ruleSet);
   } catch (err) {
     console.error(`[prism] check skipped: engine error: ${errorMessage(err)}`);
     logHookEvent(logPath, "post", filePath, "SKIPPED engine-error");
-    return;
+    return null;
   }
 
-  if (check.blocks.length === 0) {
+  if (checkResult.blocks.length === 0) {
     logHookEvent(
       logPath,
       "post",
       filePath,
-      cleanResult(check.semanticSkipReason),
+      cleanResult(checkResult.semanticSkipReason),
     );
-    return;
+    return null;
   }
 
-  logHookEvent(logPath, "post", filePath, blockedResult(check.blocks));
-  writeHookCorrection(format, filePath, check.blocks);
+  logHookEvent(logPath, "post", filePath, blockedResult(checkResult.blocks));
+  return renderCorrection(format, filePath, checkResult.blocks);
 }
 
 /**
@@ -458,13 +1457,13 @@ function runStopHook(event: HookEvent, format: HookFormat): void {
   let candidates = transcriptPath
     ? changedFilesFromTranscript(transcriptPath)
     : [];
-  candidates = dedupeApplicableExisting(candidates, applicable);
+  candidates = dedupeApplicableExisting(candidates, ruleSet, cwd);
   if (candidates.length === 0) {
     source = "scan";
     candidates = scanSourceDir(
       process.env.PRISM_STOP_SCAN_DIR ?? cwd,
       applicable,
-    );
+    ).filter((file) => isFileApplicable(file, ruleSet));
   }
   candidates = candidates.slice(0, STOP_SCAN_FILE_CAP);
 
@@ -472,7 +1471,7 @@ function runStopHook(event: HookEvent, format: HookFormat): void {
   for (const file of candidates) {
     let content: string;
     try {
-      content = readFileSync(file, "utf8");
+      content = readFileSync(resolveForFs(file, cwd), "utf8");
     } catch {
       continue;
     }
@@ -542,16 +1541,6 @@ async function collectBlockingFindings(
   return { blocks: [], semanticSkipReason };
 }
 
-function isFileEditTool(name: string): boolean {
-  return FILE_EDIT_TOOLS.has(name.toLowerCase());
-}
-
-function extractCwd(event: HookEvent): string | null {
-  return typeof event.cwd === "string" && event.cwd.length > 0
-    ? event.cwd
-    : null;
-}
-
 function extractTranscriptPath(event: HookEvent): string | null {
   return typeof event.transcript_path === "string" &&
     event.transcript_path.length > 0
@@ -561,16 +1550,17 @@ function extractTranscriptPath(event: HookEvent): string | null {
 
 function dedupeApplicableExisting(
   files: string[],
-  applicable: Set<string>,
+  ruleSet: RuleSet,
+  cwd: string,
 ): string[] {
   const seen = new Set<string>();
   const out: string[] = [];
   for (const file of files) {
-    const key = resolve(file);
+    const key = resolveForFs(file, cwd);
     if (seen.has(key)) continue;
     seen.add(key);
-    if (!applicable.has(extname(file).toLowerCase())) continue;
-    if (!existsSync(file)) continue;
+    if (!isFileApplicable(file, ruleSet)) continue;
+    if (!existsSync(key)) continue;
     out.push(file);
   }
   return out;
@@ -621,19 +1611,38 @@ function renderCorrection(
     : formatHookForAgent(format, filePath, blocks);
 }
 
+function writeSection(section: string): void {
+  process.stderr.write(`${section}\n`);
+  process.exitCode = 2;
+}
+
 function writeHookCorrection(
   format: HookFormat,
   filePath: string,
   blocks: Finding[],
 ): void {
-  process.stderr.write(`${renderCorrection(format, filePath, blocks)}\n`);
-  process.exitCode = 2;
+  writeSection(renderCorrection(format, filePath, blocks));
 }
 
-function runStandalone(files: string[], rulesOverride?: string): void {
+function runStandalone(
+  files: string[],
+  rulesOverride?: string,
+  json = false,
+): void {
   if (files.length === 0) {
-    console.error(chalk.red("prism check: no files given."));
-    console.error("Usage: prism check <file|dir...> [--rules <path>]");
+    if (json) {
+      console.log(
+        JSON.stringify({
+          status: "error",
+          error: "no files given",
+          files: [],
+          readErrors: [],
+        }),
+      );
+    } else {
+      console.error(chalk.red("prism check: no files given."));
+      console.error("Usage: prism check <file|dir...> [--rules <path>]");
+    }
     process.exitCode = 2;
     return;
   }
@@ -648,7 +1657,18 @@ function runStandalone(files: string[], rulesOverride?: string): void {
     }
     ruleSet = loadRuleSet(rulesPath);
   } catch (err) {
-    console.error(chalk.red(`prism check: ${errorMessage(err)}`));
+    if (json) {
+      console.log(
+        JSON.stringify({
+          status: "error",
+          error: errorMessage(err),
+          files: [],
+          readErrors: [],
+        }),
+      );
+    } else {
+      console.error(chalk.red(`prism check: ${errorMessage(err)}`));
+    }
     process.exitCode = 2;
     return;
   }
@@ -676,7 +1696,32 @@ function runStandalone(files: string[], rulesOverride?: string): void {
     warns += findings.filter((f) => f.severity === "warn").length;
   }
 
-  console.log(formatPretty(byFile, blocks, warns));
+  if (json) {
+    console.log(
+      JSON.stringify(
+        {
+          status:
+            readErrors.length > 0
+              ? "error"
+              : blocks > 0
+                ? "fail"
+                : "pass",
+          blocks,
+          warnings: warns,
+          checkedFiles: targets.length,
+          files: [...byFile.entries()].map(([file, findings]) => ({
+            file,
+            findings,
+          })),
+          readErrors,
+        },
+        null,
+        2,
+      ),
+    );
+  } else {
+    console.log(formatPretty(byFile, blocks, warns));
+  }
   for (const error of readErrors) {
     console.error(chalk.red(`prism check: ${error}`));
   }

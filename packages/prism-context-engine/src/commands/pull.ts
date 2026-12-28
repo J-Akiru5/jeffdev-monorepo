@@ -25,12 +25,17 @@ import {
   type ProjectConfig,
 } from "../rules/project-config.js";
 import { parseRuleSet } from "../rules/parse.js";
+import type { RuleSet } from "../rules/types.js";
+import { compileAgentFiles } from "../context/agent-files.js";
+import { buildProjectContext } from "../rules/context.js";
 
 const DEFAULT_API_URL = "https://prism.syntaxure.dev";
 
 export interface PullOptions {
   project?: string;
   yes?: boolean;
+  /** Skip regenerating AGENTS.md / CLAUDE.md / etc. after a successful pull. */
+  noContext?: boolean;
   /** Internal — lets tests point pull() at a fixture directory instead of
    *  the real process.cwd(). Not exposed as a CLI flag. */
   cwd?: string;
@@ -140,7 +145,7 @@ export async function pull(options: PullOptions = {}): Promise<void> {
     return;
   }
 
-  let ruleSet;
+  let ruleSet: RuleSet;
   try {
     ruleSet = parseRuleSet(JSON.stringify(body));
   } catch (err) {
@@ -157,6 +162,28 @@ export async function pull(options: PullOptions = {}): Promise<void> {
   config.activeProject = slug;
   config.projects[slug] = { id: projectId, lastPulled: now };
   saveProjectConfig(config, cwd);
+
+  if (!options.noContext) {
+    try {
+      const context = buildProjectContext(cwd, {
+        ruleSet,
+        rulesPath,
+      });
+      const results = compileAgentFiles(cwd, context);
+      const changed = results.filter((r) => r.outcome !== "unchanged");
+      if (changed.length > 0) {
+        console.log(
+          chalk.dim(
+            `  Updated ${changed.length} agent context file(s): ${changed.map((r) => r.path).join(", ")}`,
+          ),
+        );
+      }
+    } catch (err) {
+      warn(
+        `Rules were pulled, but agent context files could not be updated: ${errorMessage(err)}`,
+      );
+    }
+  }
 
   console.log(
     chalk.green(

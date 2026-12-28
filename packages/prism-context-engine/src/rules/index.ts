@@ -13,6 +13,9 @@ export type {
   RequiredTokenCheck,
   BannedImportCheck,
   ArbitraryValueCheck,
+  NamingPatternCheck,
+  FilePlacementCheck,
+  RequiredImportCheck,
   RuleCategory,
   RuleSeverity,
   RuleSet,
@@ -30,5 +33,30 @@ export {
   checkContent,
   checkFile,
   isFileApplicable,
+  fileMatchesExtensions,
+  ruleAppliesToPath,
 } from "./engine.js";
 export { formatFindingLine, formatPretty, formatHookClaudeCode } from "./format.js";
+export {
+  buildProjectContext,
+  contextToJson,
+  estimateTokens,
+  renderContextMarkdown,
+  renderRuleSetMarkdown,
+  ruleRelevanceScore,
+  selectRulesForTask,
+  summarizeRule,
+  describeRuleAppliesTo,
+  wrapContextBlock,
+  upsertManagedBlock,
+  writeManagedContextFile,
+  CONTEXT_BLOCK_START,
+  CONTEXT_BLOCK_END,
+} from "./context.js";
+export type {
+  ProjectContextData,
+  BuildContextOptions,
+  ContextCommand,
+  ManagedWriteOutcome,
+  RenderContextOptions,
+} from "./context.js";

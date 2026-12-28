@@ -79,7 +79,17 @@ export interface PrismRule {
   category: RuleCategory;
   severity?: RuleSeverity;
   instruction?: string;
+  /** Optional extensions or simple globs (e.g. ".tsx", ".test.ts",
+   *  "*.spec.ts"). Matching is case-insensitive. */
   extensions?: string[];
+  /** Optional path regex (tested against the normalized, forward-slash path). */
+  includePattern?: string;
+  /** Optional path regex; matching files are skipped by this rule. */
+  excludePattern?: string;
+  /** Optional free-form grouping tags for filtering and relevance ranking. */
+  tags?: string[];
+  /** Optional ordering hint (higher = more important in context output). */
+  priority?: number;
   check?: CheckBlock;
 }
 

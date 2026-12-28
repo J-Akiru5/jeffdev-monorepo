@@ -39,6 +39,18 @@ describe("formatHookClaudeCode", () => {
     expect(text).toContain("...and 3 more.");
     expect(text).not.toContain("Line 6 ");
   });
+
+  it("keeps the existing Claude Code output byte-identical", () => {
+    expect(
+      formatHookClaudeCode("src/components/PrimaryButton.tsx", [finding()]),
+    ).toBe(
+      [
+        "PRISM PASS blocked write to PrimaryButton.tsx — 1 rule violation must be fixed now:",
+        "1. Line 12 (styling/no-hex): replace '#06b6d4' with 'var(--brand-primary)' — Use the design token.",
+        "Apply exactly these edits to PrimaryButton.tsx, then continue your original task.",
+      ].join("\n"),
+    );
+  });
 });
 
 describe("formatFindingLine", () => {

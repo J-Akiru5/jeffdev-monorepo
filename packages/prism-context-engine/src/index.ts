@@ -75,30 +75,43 @@ import {
 import { doctor } from "./commands/doctor.js";
 import { status } from "./commands/status.js";
 import { check } from "./commands/check.js";
+import { contextCommand } from "./commands/context.js";
+import { exportAgentFiles } from "./commands/export.js";
+import { getPackageVersion } from "./version.js";
 
 const program = new Command();
 
 program
   .name("prism")
   .description("Prism Context Engine CLI - Context Governance for LLMs")
-  .version("1.2.0");
+  .version(getPackageVersion());
 
 program
   .command("login")
   .description("Authenticate with Prism Cloud")
-  .action(login);
+  .option(
+    "--token <token>",
+    "Save an authentication token directly (for CI/dev)",
+  )
+  .action((opts) => login({ token: opts.token }));
 
 program
   .command("init")
   .description(
-    "Local onboarding — scan design tokens, generate .prism/rules.json, wire the Claude Code hooks (PreToolUse + PostToolUse + Stop). No network, no account.",
+    "Local onboarding — scan design tokens, generate .prism/rules.json, write AGENTS.md/CLAUDE.md/Cursor/Copilot/Gemini/Devin instructions, and wire agent hooks. No network, no account.",
   )
   .option("--yes", "Skip prompts and accept defaults (for CI)")
   .option(
     "--force",
     "Overwrite an existing .prism/rules.json without prompting",
   )
-  .action((opts) => init(opts));
+  .option(
+    "--no-context",
+    "Skip generating AGENTS.md, CLAUDE.md, Cursor rules, Copilot and Gemini instructions",
+  )
+  .action((opts) =>
+    init({ ...opts, noContext: opts.context === false }),
+  );
 
 program
   .command("pull")
@@ -107,14 +120,49 @@ program
   )
   .option("-p, --project <slug>", "Project slug to pull rules for")
   .option("--yes", "Skip prompts; auto-pick a project if needed (for CI)")
-  .action((opts) => pull(opts));
+  .option(
+    "--no-context",
+    "Skip regenerating AGENTS.md, CLAUDE.md and other agent context files",
+  )
+  .action((opts) =>
+    pull({ ...opts, noContext: opts.context === false }),
+  );
 
 program
   .command("ide-setup")
+  .alias("setup")
   .description(
-    "Auto-detect IDEs (Cursor/Windsurf/VS Code/Claude Desktop) and configure MCP connection",
+    "Configure Prism's local MCP server for coding agents (Claude Code, Cursor, VS Code, OpenCode, Codex, Gemini CLI, Windsurf/Devin, Claude Desktop)",
   )
-  .action(ideSetup);
+  .option("--yes", "Non-interactive: install project configs with defaults")
+  .option("--dry-run", "Show what would change without writing files")
+  .option("--json", "Output machine-readable JSON")
+  .option(
+    "--scope <scope>",
+    "Config scope: project or global (default: project, global-only agents use global)",
+  )
+  .option(
+    "--agents <ids>",
+    "Comma-separated agent ids: claude-code,cursor,vscode,copilot-cli,opencode,codex,gemini-cli,windsurf,claude-desktop",
+  )
+  .action((opts) =>
+    ideSetup({
+      yes: opts.yes,
+      dryRun: opts.dryRun,
+      json: opts.json,
+      scope:
+        opts.scope === "global" || opts.scope === "project"
+          ? opts.scope
+          : undefined,
+      agents:
+        typeof opts.agents === "string"
+          ? opts.agents
+              .split(",")
+              .map((value: string) => value.trim())
+              .filter(Boolean)
+          : undefined,
+    }),
+  );
 
 program
   .command("sync")
@@ -130,14 +178,18 @@ program
   .command("serve")
   .description("Start Prism MCP server for IDE integration (stdio transport)")
   .option("--offline", "Force offline/cache-only mode")
+  .option(
+    "--full",
+    "Use the full cloud-connected MCP server even when local project rules exist",
+  )
   .action((opts) => serve(opts));
 
 program
   .command("connect")
   .description(
-    "Launch MCP proxy for IDE integration, or scan a URL for rule extraction",
+    "Legacy MCP proxy helper (URL scanning is not available in this build; use `prism init` or `prism setup`)",
   )
-  .option("-u, --url <url>", "URL to scan for automatic rule extraction")
+  .option("-u, --url <url>", "Deprecated — URL scanning is no longer available")
   .action((opts) => connect(opts));
 
 // Rules (enhanced with CRUD)
@@ -382,6 +434,43 @@ program
   .option("--json", "Output as JSON")
   .action((opts) => status(opts));
 
+// Context (agent-readable project brief)
+program
+  .command("context")
+  .description(
+    "Print the project's Prism context (stack, commands, rules) for coding agents",
+  )
+  .option("-p, --path <dir>", "Project directory (default: current directory)")
+  .option("-t, --task <task>", "Rank rules by relevance to a task")
+  .option("-b, --max-tokens <number>", "Token budget for rules", "4000")
+  .option("--json", "Output as JSON")
+  .action((opts) => contextCommand(opts));
+
+// Export native agent instruction files
+program
+  .command("export")
+  .description(
+    "Generate AGENTS.md, CLAUDE.md, Cursor, Copilot, Gemini and Devin instruction files from .prism/rules.json",
+  )
+  .option(
+    "-t, --target <targets>",
+    "Comma-separated targets: agents,claude,cursor,copilot,gemini,devin (or all)",
+    "all",
+  )
+  .option("--check", "CI drift check: exit 1 if any file is missing or stale")
+  .option("--dry-run", "Preview changes without writing files")
+  .option("--json", "Output as JSON")
+  .option("-p, --path <dir>", "Project directory (default: current directory)")
+  .action((opts) =>
+    exportAgentFiles({
+      target: opts.target,
+      check: opts.check,
+      dryRun: opts.dryRun,
+      json: opts.json,
+      path: opts.path,
+    }),
+  );
+
 // Check (the Pass)
 program
   .command("check")
@@ -395,6 +484,7 @@ program
     "Agent hook mode: read a PreToolUse/PostToolUse/Stop event JSON from stdin, exit 2 on blocking violations",
   )
   .option("--format <format>", "Hook message format", "claude-code")
+  .option("--json", "Standalone lint mode: print machine-readable JSON")
   .action((files, opts) => check(files, opts));
 
 // Sandbox evaluation (Phase 4.5 arm's-length boundary; contract v1 -
