@@ -1,8 +1,8 @@
 import { describe, it, expect } from "vitest";
-import { isAllowedEnvKey } from "./serve.js";
+import { isAllowedEnvKey, resolveServeProjectDir } from "./serve.js";
 
 describe("serve env allowlist", () => {
-  it("allows Prism and supported provider keys", () => {
+  it("allows Prism and supported provider keys from user-owned ~/.prism/.env", () => {
     for (const key of [
       "PRISM_TOKEN",
       "PRISM_API_KEY",
@@ -15,7 +15,7 @@ describe("serve env allowlist", () => {
       "OPENAI_API_KEY",
       "ANTHROPIC_API_KEY",
     ]) {
-      expect(isAllowedEnvKey(key), key).toBe(true);
+      expect(isAllowedEnvKey(key, "user"), key).toBe(true);
     }
   });
 
@@ -29,7 +29,44 @@ describe("serve env allowlist", () => {
       "COMPUTERNAME",
       "HOME",
     ]) {
-      expect(isAllowedEnvKey(key), key).toBe(false);
+      expect(isAllowedEnvKey(key, "user"), key).toBe(false);
+      expect(isAllowedEnvKey(key, "project"), key).toBe(false);
     }
+  });
+
+  it("project .env may only supply credentials, never endpoint/routing overrides", () => {
+    for (const key of [
+      "GEMINI_API_KEY",
+      "OPENAI_API_KEY",
+      "ANTHROPIC_API_KEY",
+      "PRISM_API_KEY",
+    ]) {
+      expect(isAllowedEnvKey(key, "project"), key).toBe(true);
+    }
+    for (const key of [
+      "PRISM_API_URL",
+      "AZURE_OPENAI_ENDPOINT",
+      "SUPABASE_URL",
+      "NEXT_PUBLIC_SUPABASE_URL",
+      "MONGODB_URI",
+      "COSMOS_ENDPOINT",
+    ]) {
+      expect(isAllowedEnvKey(key, "project"), key).toBe(false);
+    }
+  });
+});
+
+describe("resolveServeProjectDir", () => {
+  it("prefers CLAUDE_PROJECT_DIR then PRISM_PROJECT_DIR then cwd", () => {
+    expect(
+      resolveServeProjectDir({
+        CLAUDE_PROJECT_DIR: "/claude",
+        PRISM_PROJECT_DIR: "/prism",
+      }),
+    ).toBe("/claude");
+    expect(resolveServeProjectDir({ PRISM_PROJECT_DIR: "/prism" })).toBe(
+      "/prism",
+    );
+    expect(resolveServeProjectDir({})).toBe(process.cwd());
   });
 });

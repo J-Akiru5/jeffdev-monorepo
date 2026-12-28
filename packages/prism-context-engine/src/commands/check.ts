@@ -578,6 +578,8 @@ interface PatchHunk {
   oldLines: string[];
   newLines: string[];
   anchor?: string;
+  /** 1-based starting line from a unified diff @@ header (optional). */
+  oldStart?: number;
 }
 
 type ParsedFilePatch =
@@ -659,6 +661,7 @@ function extractPatchEdits(
   const cwd = extractCwd(event);
   const pending = new Map<string, string>();
   const edits: ProposedEdit[] = [];
+  let firstError: string | null = null;
   const pathKey = (p: string) => p.replace(/\\/g, "/");
 
   for (const file of parsed.files) {
@@ -681,16 +684,28 @@ function extractPatchEdits(
       try {
         content = readFile(readPath);
       } catch {
-        return { ok: false, reason: "file-unreadable" };
+        // Isolate failures per file: one unreadable file must not disable
+        // checking the other files in the same patch.
+        if (!firstError) firstError = "file-unreadable";
+        continue;
       }
     }
+    let fileFailed = false;
     for (const hunk of file.hunks) {
       const applied = applyPatchHunk(content, hunk);
-      if (!applied.ok) return applied;
+      if (!applied.ok) {
+        if (!firstError) firstError = applied.reason;
+        fileFailed = true;
+        break;
+      }
       content = applied.content;
     }
+    if (fileFailed) continue;
     pending.set(key, content);
     edits.push({ filePath: file.filePath, content });
+  }
+  if (edits.length === 0 && firstError) {
+    return { ok: false, reason: firstError };
   }
   return { ok: true, edits };
 }
@@ -699,23 +714,82 @@ function applyPatchHunk(
   content: string,
   hunk: PatchHunk,
 ): ProposedExtraction {
-  const oldText = hunk.oldLines.join("\n");
-  const newText = hunk.newLines.join("\n");
-  if (oldText === "") return { ok: false, reason: "empty-old-string" };
-  let normalized = content.replace(/\r\n/g, "\n");
-  let start = 0;
-  if (hunk.anchor) {
-    const anchorIndex = normalized.indexOf(hunk.anchor);
-    if (anchorIndex >= 0) start = anchorIndex;
+  const normalized = content.replace(/\r\n/g, "\n");
+  const hadTrailingNewline = normalized.endsWith("\n");
+  const body = hadTrailingNewline ? normalized.slice(0, -1) : normalized;
+  const lines = body.length === 0 ? [] : body.split("\n");
+
+  const finish = (nextLines: string[]): ProposedExtraction => {
+    if (nextLines.length === 0) return { ok: true, content: "" };
+    return {
+      ok: true,
+      content:
+        nextLines.join("\n") + (hadTrailingNewline ? "\n" : ""),
+    };
+  };
+
+  // Pure insertion hunk (no old lines): use unified-diff line numbers or an
+  // anchor line; with neither, append at end of file.
+  if (hunk.oldLines.length === 0) {
+    if (hunk.newLines.length === 0) return { ok: true, content: normalized };
+    let insertIndex = lines.length;
+    if (hunk.oldStart !== undefined) {
+      insertIndex = Math.min(Math.max(hunk.oldStart, 0), lines.length);
+    } else if (hunk.anchor) {
+      const anchorIndex = lines.findIndex((line) =>
+        line.includes(hunk.anchor!),
+      );
+      insertIndex = anchorIndex >= 0 ? anchorIndex + 1 : lines.length;
+    }
+    const next = [...lines];
+    next.splice(insertIndex, 0, ...hunk.newLines);
+    return finish(next);
   }
-  let index = normalized.indexOf(oldText, start);
-  if (index === -1 && start > 0) index = normalized.indexOf(oldText);
-  if (index === -1) return { ok: false, reason: "old-string-not-found" };
-  normalized =
-    normalized.slice(0, index) +
-    newText +
-    normalized.slice(index + oldText.length);
-  return { ok: true, content: normalized };
+
+  const oldLines = hunk.oldLines;
+  let searchStart = 0;
+  if (hunk.anchor) {
+    const anchorIndex = lines.findIndex((line) =>
+      line.includes(hunk.anchor!),
+    );
+    if (anchorIndex >= 0) searchStart = anchorIndex;
+  }
+
+  const findLineMatch = (start: number): number => {
+    const limit = lines.length - oldLines.length;
+    for (let i = start; i <= limit; i++) {
+      let matches = true;
+      for (let j = 0; j < oldLines.length; j++) {
+        if (lines[i + j] !== oldLines[j]) {
+          matches = false;
+          break;
+        }
+      }
+      if (matches) return i;
+    }
+    return -1;
+  };
+
+  let index = findLineMatch(searchStart);
+  if (index === -1 && searchStart > 0) index = findLineMatch(0);
+  if (index === -1 && hunk.oldStart !== undefined) {
+    const hinted = Math.max(hunk.oldStart - 1, 0);
+    index = findLineMatch(hinted);
+  }
+
+  if (index !== -1) {
+    const next = [...lines];
+    next.splice(index, oldLines.length, ...hunk.newLines);
+    return finish(next);
+  }
+
+  // Fallback for partial-line old text (not a line-complete hunk).
+  const oldText = oldLines.join("\n");
+  const newText = hunk.newLines.join("\n");
+  if (oldText.length > 0 && normalized.includes(oldText)) {
+    return { ok: true, content: normalized.replace(oldText, newText) };
+  }
+  return { ok: false, reason: "old-string-not-found" };
 }
 
 function isCodexSectionBoundary(line: string): boolean {
@@ -937,6 +1011,10 @@ function parseUnifiedDiff(
       if (cur.startsWith("@@")) {
         if (current) hunks.push(current);
         current = { oldLines: [], newLines: [] };
+        const header = /^@@ -(\d+)(?:,\d+)? \+(\d+)(?:,\d+)? @@/.exec(cur);
+        if (header) {
+          current.oldStart = parseInt(header[1]!, 10);
+        }
         i++;
         continue;
       }
@@ -1152,6 +1230,7 @@ async function runPreToolUse(
         singleFilePath,
         proposed.content,
         ruleSet,
+        dirname(dirname(rulesPath)),
       );
     } catch (err) {
       console.error(`[prism] check skipped: engine error: ${errorMessage(err)}`);
@@ -1229,6 +1308,7 @@ async function runPreToolUse(
         filePath,
         edit.content,
         ruleSet,
+        dirname(dirname(rulesPath)),
       );
     } catch (err) {
       console.error(`[prism] check skipped: engine error: ${errorMessage(err)}`);
@@ -1401,7 +1481,12 @@ async function checkPostFile(
 
   let checkResult: BlockingCheckResult;
   try {
-    checkResult = await collectBlockingFindings(filePath, content, ruleSet);
+    checkResult = await collectBlockingFindings(
+      filePath,
+      content,
+      ruleSet,
+      dirname(dirname(rulesPath)),
+    );
   } catch (err) {
     console.error(`[prism] check skipped: engine error: ${errorMessage(err)}`);
     logHookEvent(logPath, "post", filePath, "SKIPPED engine-error");
@@ -1467,17 +1552,19 @@ function runStopHook(event: HookEvent, format: HookFormat): void {
   }
   candidates = candidates.slice(0, STOP_SCAN_FILE_CAP);
 
+  const stopRoot = rulesPath ? dirname(dirname(rulesPath)) : undefined;
   const byFile = new Map<string, Finding[]>();
   for (const file of candidates) {
     let content: string;
+    const resolvedFile = resolveForFs(file, cwd);
     try {
-      content = readFileSync(resolveForFs(file, cwd), "utf8");
+      content = readFileSync(resolvedFile, "utf8");
     } catch {
       continue;
     }
     let findings: Finding[];
     try {
-      findings = checkContent(file, content, ruleSet);
+      findings = checkContent(resolvedFile, content, ruleSet, stopRoot);
     } catch {
       continue;
     }
@@ -1525,8 +1612,9 @@ async function collectBlockingFindings(
   filePath: string,
   content: string,
   ruleSet: RuleSet,
+  rootDir?: string,
 ): Promise<BlockingCheckResult> {
-  const findings = checkContent(filePath, content, ruleSet);
+  const findings = checkContent(filePath, content, ruleSet, rootDir);
   const blocks = findings.filter((f) => f.severity === "block");
   if (blocks.length > 0) return { blocks };
   if (!semanticEnabled()) return { blocks: [] };
@@ -1648,6 +1736,7 @@ function runStandalone(
   }
 
   let ruleSet: RuleSet;
+  let projectRoot: string | undefined;
   try {
     const rulesPath = rulesOverride ?? findRulesPath(process.cwd());
     if (!rulesPath) {
@@ -1655,6 +1744,7 @@ function runStandalone(
         "no .prism/rules.json found (searched upward from the current directory)",
       );
     }
+    projectRoot = dirname(dirname(rulesPath));
     ruleSet = loadRuleSet(rulesPath);
   } catch (err) {
     if (json) {
@@ -1689,7 +1779,7 @@ function runStandalone(
       readErrors.push(`cannot read ${target}: ${errorMessage(err)}`);
       continue;
     }
-    const findings = checkContent(target, content, ruleSet);
+    const findings = checkContent(target, content, ruleSet, projectRoot);
     if (findings.length === 0) continue;
     byFile.set(target, findings);
     blocks += findings.filter((f) => f.severity === "block").length;

@@ -652,9 +652,20 @@ function hasCodexPrismSection(content: string): boolean {
 function validateTomlLite(content: string): string | null {
   const lines = content.split(/\r?\n/);
   let prismHeaders = 0;
+  let inMultiline: '"""' | "'''" | null = null;
   for (let i = 0; i < lines.length; i++) {
-    const trimmed = (lines[i] ?? "").trim();
+    const rawLine = lines[i] ?? "";
+    const trimmed = rawLine.trim();
+    if (inMultiline) {
+      if (trimmed.includes(inMultiline)) inMultiline = null;
+      continue;
+    }
     if (trimmed.length === 0 || trimmed.startsWith("#")) continue;
+    for (const delimiter of ['"""', "'''"] as const) {
+      const occurrences = trimmed.split(delimiter).length - 1;
+      if (occurrences % 2 === 1) inMultiline = delimiter;
+    }
+    if (inMultiline) continue;
     if (trimmed.startsWith("[")) {
       const isArrayTable = /^\[\[[^[\]]+\]\]\s*(?:#.*)?$/.test(trimmed);
       const isTable = /^\[[^[\]]+\]\s*(?:#.*)?$/.test(trimmed);
@@ -669,6 +680,37 @@ function validateTomlLite(content: string): string | null {
       }
     }
   }
+  return null;
+}
+
+function extractCodexPrismSection(content: string): string | null {
+  const lines = content.split(/\r?\n/);
+  let inside = false;
+  const section: string[] = [];
+  for (const line of lines) {
+    const trimmed = line.trim();
+    if (!inside) {
+      if (CODEX_PRISM_HEADER_RE.test(trimmed)) {
+        inside = true;
+        section.push(line);
+      }
+      continue;
+    }
+    if (/^\[/.test(trimmed)) break;
+    section.push(line);
+  }
+  return inside ? section.join("\n") : null;
+}
+
+function validateCodexPrismSection(section: string): string | null {
+  const hasCommand =
+    /^\s*command\s*=\s*(?:"[^"]+"|'[^']+')\s*(?:#.*)?$/m.test(section);
+  if (!hasCommand) return "[mcp_servers.prism] is missing a command";
+  const argsMatch =
+    /^\s*args\s*=\s*\[([\s\S]*?)\]\s*(?:#.*)?$/m.exec(section);
+  if (!argsMatch) return "[mcp_servers.prism] is missing args";
+  const strings = argsMatch[1]!.match(/(?:"[^"]*"|'[^']*')/g) ?? [];
+  if (strings.length === 0) return "[mcp_servers.prism] args is empty";
   return null;
 }
 
@@ -696,6 +738,16 @@ function installTomlConfig(
       };
     }
     if (hasCodexPrismSection(existing)) {
+      const section = extractCodexPrismSection(existing);
+      const sectionError = section
+        ? validateCodexPrismSection(section)
+        : "missing [mcp_servers.prism]";
+      if (sectionError) {
+        return {
+          outcome: "invalid-toml",
+          message: `${sectionError} — left untouched.`,
+        };
+      }
       return { outcome: "unchanged" };
     }
   }
@@ -899,7 +951,14 @@ function inspectTomlStatus(
   }
   const validationError = validateTomlLite(content);
   if (validationError) return { status: "invalid", message: validationError };
-  if (hasCodexPrismSection(content)) return { status: "configured" };
+  if (hasCodexPrismSection(content)) {
+    const section = extractCodexPrismSection(content);
+    const sectionError = section
+      ? validateCodexPrismSection(section)
+      : "missing [mcp_servers.prism]";
+    if (sectionError) return { status: "invalid", message: sectionError };
+    return { status: "configured" };
+  }
   return { status: "missing" };
 }
 

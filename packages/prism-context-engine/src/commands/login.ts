@@ -78,13 +78,12 @@ export function buildBrowserCommand(
 ): BrowserLaunch {
   const safeUrl = validateAuthUrl(url);
   if (platform === "win32") {
-    // cmd.exe parses its own command line even when spawn() is used without a
-    // shell; quoting the URL keeps metacharacters (&, |, ^) literal, and the
-    // strict URL validation above guarantees no embedded quotes/control chars.
+    // explorer.exe opens the default browser directly from argv without a
+    // shell, so cmd.exe metacharacters (%VAR%, &, |, ^) are never interpreted.
     return {
-      command: "cmd",
-      args: ["/c", "start", "", `"${safeUrl.href}"`],
-      options: { windowsVerbatimArguments: true },
+      command: "explorer.exe",
+      args: [safeUrl.href],
+      options: {},
     };
   }
   if (platform === "darwin") {
@@ -176,6 +175,7 @@ export async function login(options: LoginOptions = {}): Promise<void> {
         chalk.dim("  Run `prism status` to verify or `prism sync` to sync cloud rules."),
       );
     } catch (error) {
+      process.exitCode = 1;
       console.error(
         chalk.red(`✗ Could not save credential: ${(error as Error).message}`),
       );

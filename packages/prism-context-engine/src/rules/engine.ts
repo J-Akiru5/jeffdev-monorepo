@@ -1,5 +1,5 @@
 import { readFileSync } from "fs";
-import { basename, extname } from "path";
+import { basename, extname, isAbsolute, relative } from "path";
 import { ruleSeverity } from "./parse.js";
 import type {
   CheckBlock,
@@ -112,21 +112,29 @@ export function applicableExtensions(ruleSet: RuleSet): Set<string> {
 /** Evaluates optional include/exclude regexes against the normalized,
  *  forward-slash path. Invalid regexes fail open (rule skipped) so a
  *  hand-constructed rule can never crash or block a scan. */
-function pathFiltersAllow(rule: PrismRule, filePath: string): boolean {
-  const normalized = normalizeMatchPath(filePath);
+function pathFiltersAllow(
+  rule: PrismRule,
+  filePath: string,
+  rootDir?: string,
+): boolean {
+  const candidates = pathPatternCandidates(filePath, rootDir);
   if (rule.includePattern) {
+    let include: RegExp;
     try {
-      if (!new RegExp(rule.includePattern).test(normalized)) return false;
+      include = new RegExp(rule.includePattern);
     } catch {
       return false;
     }
+    if (!candidates.some((candidate) => include.test(candidate))) return false;
   }
   if (rule.excludePattern) {
+    let exclude: RegExp;
     try {
-      if (new RegExp(rule.excludePattern).test(normalized)) return false;
+      exclude = new RegExp(rule.excludePattern);
     } catch {
       return false;
     }
+    if (candidates.some((candidate) => exclude.test(candidate))) return false;
   }
   return true;
 }
@@ -144,15 +152,47 @@ export function isFileApplicable(filePath: string, ruleSet: RuleSet): boolean {
 }
 
 function normalizeMatchPath(filePath: string): string {
-  return filePath.replace(/\\/g, "/");
+  return filePath.replace(/\\/g, "/").replace(/^\.\//, "");
+}
+
+function pathPatternCandidates(filePath: string, rootDir?: string): string[] {
+  const raw = normalizeMatchPath(filePath);
+  const candidates: string[] = [];
+  if (rootDir && isAbsolute(filePath)) {
+    const rel = relative(rootDir, filePath).replace(/\\/g, "/");
+    if (rel && !rel.startsWith("..") && !isAbsolute(rel)) {
+      candidates.push(rel);
+    }
+  }
+  candidates.push(raw);
+  return candidates;
+}
+
+function testPathPattern(
+  pattern: string,
+  filePath: string,
+  rootDir?: string,
+): boolean {
+  let regex: RegExp;
+  try {
+    regex = new RegExp(pattern);
+  } catch {
+    return false;
+  }
+  return pathPatternCandidates(filePath, rootDir).some((candidate) =>
+    regex.test(candidate),
+  );
 }
 
 /** Whether a rule applies to a specific file: extension + optional path
- *  include/exclude regexes. Invalid regexes fail open at scan time (already
- *  rejected at parse time for loaded rule sets). */
+ *  include/exclude regexes. When `rootDir` (the project root containing
+ *  `.prism/`) is provided, absolute paths are also tested in root-relative
+ *  form so portable patterns like `^src/components/` work in CLI/hook/MCP
+ *  usage as well as in unit tests. Invalid regexes fail open. */
 export function ruleAppliesToPath(
   rule: PrismRule,
   filePath: string,
+  rootDir?: string,
 ): boolean {
   if (
     rule.extensions &&
@@ -161,7 +201,7 @@ export function ruleAppliesToPath(
   ) {
     return false;
   }
-  return pathFiltersAllow(rule, filePath);
+  return pathFiltersAllow(rule, filePath, rootDir);
 }
 
 export function checkFile(filePath: string, ruleSet: RuleSet): Finding[] {
@@ -270,6 +310,7 @@ export function checkContent(
   filePath: string,
   content: string,
   ruleSet: RuleSet,
+  rootDir?: string,
 ): Finding[] {
   const findings: Finding[] = [];
   const lines = content.split(/\r?\n/);
@@ -281,14 +322,14 @@ export function checkContent(
     if (suppressions.file.rules.has(rule.id)) continue;
     let applies = false;
     try {
-      applies = ruleAppliesToPath(rule, filePath);
+      applies = ruleAppliesToPath(rule, filePath, rootDir);
     } catch {
       applies = false;
     }
     if (!applies) continue;
     const ruleFindings: Finding[] = [];
     try {
-      scanRule(filePath, lines, rule, check, ruleFindings);
+      scanRule(filePath, lines, rule, check, ruleFindings, rootDir);
     } catch {
       // Hand-constructed rules can carry an uncompilable regex or bad
       // flags; fail open by skipping that rule and continuing with others.
@@ -336,6 +377,7 @@ function scanRule(
   rule: PrismRule,
   check: CheckBlock,
   findings: Finding[],
+  rootDir?: string,
 ): void {
   switch (check.type) {
     case "forbidden_pattern":
@@ -357,7 +399,7 @@ function scanRule(
       scanFilePlacement(filePath, rule, check, findings);
       break;
     case "required_import":
-      scanRequiredImport(filePath, lines, rule, check, findings);
+      scanRequiredImport(filePath, lines, rule, check, findings, rootDir);
       break;
   }
 }
@@ -569,17 +611,15 @@ function scanRequiredImport(
   rule: PrismRule,
   check: Extract<CheckBlock, { type: "required_import" }>,
   findings: Finding[],
+  rootDir?: string,
 ): void {
   // Optional path scoping (e.g. pytest only in test files). Non-matching
   // paths skip the rule entirely.
-  if (check.includePattern) {
-    let include: RegExp;
-    try {
-      include = new RegExp(check.includePattern);
-    } catch {
-      return;
-    }
-    if (!include.test(normalizeSeparators(filePath))) return;
+  if (
+    check.includePattern &&
+    !testPathPattern(check.includePattern, filePath, rootDir)
+  ) {
+    return;
   }
 
   // Union matcher across import syntaxes. A Go file never matches the

@@ -102,7 +102,7 @@ describe("three-hook wiring (PreToolUse + PostToolUse + Stop)", () => {
     expect(result.outcome).toBe("created");
     const settings = JSON.parse(readFileSync(result.path, "utf8"));
     expect(settings.hooks.PreToolUse[0].matcher).toBe(
-      "Write|Edit|MultiEdit|NotebookEdit",
+      "Write|Edit|MultiEdit",
     );
     expect(settings.hooks.PreToolUse[0].hooks[0].command).toBe(HOOK_COMMAND);
     expect(settings.hooks.PostToolUse[0].matcher).toBe("Write|Edit");

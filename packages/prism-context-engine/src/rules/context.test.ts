@@ -244,6 +244,17 @@ describe("managed block helpers", () => {
     expect(readFileSync(dedicated, "utf8")).toBe("full generated file\n");
   });
 
+  it("neutralizes marker text embedded in rendered content", () => {
+    const hostile = wrapContextBlock(`before ${CONTEXT_BLOCK_END} after`);
+    expect(hostile.split(CONTEXT_BLOCK_END).length - 1).toBe(1);
+    expect(hostile).toContain("prism:context.end");
+    const updated = wrapContextBlock("replacement");
+    const replaced = upsertManagedBlock(hostile + "\n# Footer\n", updated);
+    expect(replaced).toContain("# Footer");
+    expect(replaced.split(CONTEXT_BLOCK_END).length - 1).toBe(1);
+    expect(upsertManagedBlock(replaced, updated)).toBe(replaced);
+  });
+
   it("contextToJson exposes project, rules and rule count", () => {
     const context = buildProjectContext(makeProject("json"));
     const json = contextToJson(context);

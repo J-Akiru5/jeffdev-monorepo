@@ -83,20 +83,26 @@ export async function init(options: InitOptions = {}): Promise<void> {
           detection,
         })
       : buildProjectContext(cwd, { detection });
-    const fileResults = compileAgentFiles(cwd, context);
-    const changed = fileResults.filter((r) => r.outcome !== "unchanged");
-    if (changed.length === 0) {
+    if (!rulesWritten && context.rulesError) {
       console.log(
-        `${chalk.green("✓")} Agent context files already up to date (${fileResults.length} files)`,
+        chalk.yellow(
+          `⚠ Existing .prism/rules.json could not be parsed (${context.rulesError}) — skipped updating agent context files.`,
+        ),
       );
     } else {
-      console.log(
-        `${chalk.green("✓")} Wrote Prism context to ${changed.length} agent file(s):`,
-      );
-      for (const result of changed) {
+      const fileResults = compileAgentFiles(cwd, context);
+      const changed = fileResults.filter((r) => r.outcome !== "unchanged");
+      if (changed.length === 0) {
         console.log(
-          chalk.dim(`    ${result.outcome}: ${result.path}`),
+          `${chalk.green("✓")} Agent context files already up to date (${fileResults.length} files)`,
         );
+      } else {
+        console.log(
+          `${chalk.green("✓")} Wrote Prism context to ${changed.length} agent file(s):`,
+        );
+        for (const result of changed) {
+          console.log(chalk.dim(`    ${result.outcome}: ${result.path}`));
+        }
       }
     }
     console.log("");

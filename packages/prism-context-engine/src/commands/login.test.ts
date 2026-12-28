@@ -37,6 +37,7 @@ function makeTmp(label: string): string {
 }
 
 const originalApiUrl = process.env.PRISM_API_URL;
+const originalExitCode = process.exitCode;
 
 beforeEach(() => {
   saveConfigMock.mockReset();
@@ -44,6 +45,7 @@ beforeEach(() => {
 });
 
 afterEach(() => {
+  process.exitCode = originalExitCode;
   if (originalApiUrl === undefined) delete process.env.PRISM_API_URL;
   else process.env.PRISM_API_URL = originalApiUrl;
   for (const dir of dirs.splice(0)) {
@@ -77,11 +79,8 @@ describe("login URL validation and browser command", () => {
     expect(mac.args).toEqual([url.href]);
 
     const win = buildBrowserCommand(url, "win32");
-    expect(win.command).toBe("cmd");
-    expect(win.args.slice(0, 3)).toEqual(["/c", "start", ""]);
-    // URL is passed as its own quoted argv entry, preserving & literally.
-    expect(win.args[3]).toBe(`"${url.href}"`);
-    expect(win.options.windowsVerbatimArguments).toBe(true);
+    expect(win.command).toBe("explorer.exe");
+    expect(win.args).toEqual([url.href]);
   });
 });
 
@@ -146,6 +145,7 @@ describe("login token persistence", () => {
     const errorSpy = vi.spyOn(console, "error").mockImplementation(() => {});
     const logSpy = vi.spyOn(console, "log").mockImplementation(() => {});
     try {
+      process.exitCode = undefined;
       await login({
         token: "short",
         homeDir: home,
@@ -154,6 +154,7 @@ describe("login token persistence", () => {
       expect(saveConfigMock).not.toHaveBeenCalled();
       expect(existsSync(join(home, ".prism", "token"))).toBe(false);
       expect(errorSpy).toHaveBeenCalled();
+      expect(process.exitCode).toBe(1);
     } finally {
       logSpy.mockRestore();
       errorSpy.mockRestore();
@@ -188,7 +189,7 @@ describe("login browser flow (spawn mocked)", () => {
       expect(options.shell).toBe(false);
       expect(Array.isArray(args)).toBe(true);
       expect(args.join(" ")).toContain("https://prism.example.test/auth/cli");
-      expect(["cmd", "open", "xdg-open"]).toContain(command);
+      expect(["explorer.exe", "open", "xdg-open"]).toContain(command);
       const output = logSpy.mock.calls
         .map((call) => call.map(String).join(" "))
         .join("\n");

@@ -35,7 +35,7 @@ prism check --json src/components/Button.tsx
 
 1. Writes `.prism/rules.json` (v1 schema). Existing rules are preserved unless you pass `--force`.
 2. Wires enforcement hooks into `.claude/settings.json` (PreToolUse + PostToolUse + Stop), `.cursor/hooks.json` (afterFileEdit), and `.agents/hooks.json` (Antigravity PostToolUse).
-3. Compiles the rule set into native agent instruction files (see [Native agent files](#native-agent-files)). Existing content is preserved; only the managed Prism block is updated. Pass `--no-context` to skip this step.
+3. Compiles the rule set into native agent instruction files (see [Native agent files](#native-agent-files)). Shared files keep your existing content; only the managed Prism block is updated. Dedicated frontmatter files (Cursor `.mdc`, Devin rule) regenerate Prism's required frontmatter while preserving body content outside the managed block. Pass `--no-context` to skip this step.
 4. Adds `.prism/activity.log` to `.gitignore`.
 
 Generated severity policy: the auto-detected token rule ships at `block` (its matches are exact hex literals lifted from your own source, so hits are real), scoped to code files (`.tsx/.jsx/.ts/.js/.html`) so your tokens' own definition lines in CSS never self-flag. The arbitrary-Tailwind-brackets rule ships at `warn` (heuristic — it may flag scaffold code) and never stops an agent's write; promote it to `"block"` in `.prism/rules.json` once you trust it.
@@ -62,7 +62,7 @@ prism pull                         # writes .prism/rules.json and refreshes agen
 | `gemini`  | `GEMINI.md`                       | Managed block                                                                           |
 | `devin`   | `.devin/rules/prism.md`           | Frontmatter (`trigger: always_on`) + managed block                                      |
 
-Shared files use `<!-- prism:context:start -->` / `<!-- prism:context:end -->` markers; everything outside the markers is left untouched. The generated content is deterministic and idempotent, and includes the project name/description, detected stack, key package scripts, every rule (including advisory/no-check rules that hooks cannot enforce), and the self-check command.
+Shared files use `<!-- prism:context:start -->` / `<!-- prism:context:end -->` markers; everything outside the markers is left untouched. Frontmatter files (Cursor `.mdc`, Devin) are Prism-owned headers: their required frontmatter is regenerated, while body content outside the markers is preserved. The generated content is deterministic and idempotent, and includes the project name/description, detected stack, key package scripts, every rule (including advisory/no-check rules that hooks cannot enforce), and the self-check command.
 
 ```bash
 prism export                              # update all agent files
@@ -117,7 +117,7 @@ Options: `--yes`, `--dry-run`, `--json`, `--scope project|global`, `--agents <co
 
 `prism check --hook` reads an agent hook event from stdin and fails open on any error or skip path:
 
-- **Claude Code**: PreToolUse (`Write|Edit|MultiEdit|NotebookEdit`), PostToolUse (`Write|Edit`), Stop gate (checks session-changed files from the transcript, falling back to a source scan). Exit 2 + correction stderr.
+- **Claude Code**: PreToolUse (`Write|Edit|MultiEdit`), PostToolUse (`Write|Edit`), Stop gate (checks session-changed files from the transcript, falling back to a source scan). Exit 2 + correction stderr.
 - **Cursor**: `.cursor/hooks.json` `afterFileEdit` (stderr correction).
 - **Antigravity**: `.agents/hooks.json` PostToolUse.
 - **Codex CLI `apply_patch`**: Pre/PostToolUse payloads using `*** Begin Patch` Add/Update/Delete File sections and `@@` hunks (multi-file supported), plus standard unified diffs.
@@ -171,7 +171,7 @@ Rule check types: `forbidden_pattern`, `required_token`, `banned_import`, `arbit
 | `PRISM_GEMINI_DEBUG`                       | Set to `1` for semantic layer debug output.                                                                          |
 | `MONGODB_URI`                              | Legacy full-server env (the full MCP server uses Supabase; the local server does not need it).                       |
 
-When spawning the full MCP server, `.env` loading only copies allowlisted Prism/provider keys (`PRISM_*`, `SUPABASE_*`, `NEXT_PUBLIC_SUPABASE_*`, `GEMINI_*`, `GOOGLE_GEMINI_*`, `OPENAI_*`, `ANTHROPIC_*`, `AZURE_OPENAI_*`, `COSMOS_*`, `UPSTASH_*`, plus the specific provider keys in `serve.ts`) — arbitrary keys such as `NODE_OPTIONS` or `PATH` are never imported.
+When spawning the full MCP server, `~/.prism/.env` may supply allowlisted Prism/provider keys (`PRISM_*`, `SUPABASE_*`, `NEXT_PUBLIC_SUPABASE_*`, `GEMINI_*`, `GOOGLE_GEMINI_*`, `OPENAI_*`, `ANTHROPIC_*`, `AZURE_OPENAI_*`, `COSMOS_*`, `UPSTASH_*`, plus the specific provider keys in `serve.ts`). Project-local `.env` files (cwd, project dir, monorepo root) may only supply credentials (`*_API_KEY`, `PRISM_TOKEN`) — never endpoint/routing overrides such as `PRISM_API_URL`, `*_ENDPOINT`, `SUPABASE_URL` or `MONGODB_URI`, and never arbitrary keys like `NODE_OPTIONS` or `PATH`.
 
 ## Local Files
 

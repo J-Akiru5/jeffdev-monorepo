@@ -448,6 +448,54 @@ describe("local MCP server (project rules)", () => {
   });
 });
 
+describe("local MCP server (glob extension snippet check)", () => {
+  it("applies glob extension rules to code-only prism_check snippets", async () => {
+    const dir = mkdtempSync(join(tmpdir(), "prism-local-server-glob-"));
+    writeFileSync(
+      join(dir, "package.json"),
+      JSON.stringify({ name: "glob-app", packageManager: "pnpm@9.1.0" }),
+    );
+    mkdirSync(join(dir, ".prism"), { recursive: true });
+    writeFileSync(
+      join(dir, ".prism", "rules.json"),
+      JSON.stringify({
+        version: 1,
+        rules: [
+          {
+            id: "styling/no-raw-hex-glob",
+            category: "styling",
+            severity: "block",
+            instruction: "Use tokens.",
+            extensions: ["*.tsx"],
+            check: {
+              type: "required_token",
+              tokenSet: "colors",
+              tokenMap: { "#ff0000": "var(--danger)" },
+            },
+          },
+        ],
+      }),
+    );
+    const { client, server } = await connect("glob-client", dir, []);
+    try {
+      const result = (await client.callTool({
+        name: "prism_check",
+        arguments: { code: "export const c = '#ff0000';" },
+      })) as CallToolResult;
+      const payload = resultJson(result);
+      expect(payload.status).toBe("fail");
+      const violations = payload.violations as Array<{ ruleId: string }>;
+      expect(violations.map((v) => v.ruleId)).toContain(
+        "styling/no-raw-hex-glob",
+      );
+    } finally {
+      await client.close();
+      await server.close();
+      rmSync(dir, { recursive: true, force: true });
+    }
+  });
+});
+
 describe("local MCP server (legacy cache fallback)", () => {
   it("falls back to legacy cached pattern rules and skills when no project rules exist", async () => {
     const dir = mkdtempSync(join(tmpdir(), "prism-local-server-legacy-"));
