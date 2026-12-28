@@ -138,6 +138,76 @@ describe("prism init (local onboarding)", () => {
     expect(readFileSync(rulesPath(dir), "utf8")).toBe("EXISTING");
   });
 
+  it("generates native agent instruction files and ignores the activity log", async () => {
+    const dir = makeTmpDir("agent-files");
+    dirs.push(dir);
+    writeFileSync(
+      join(dir, "package.json"),
+      JSON.stringify({
+        name: "agent-files-demo",
+        packageManager: "pnpm@9.1.0",
+        scripts: { dev: "next dev", test: "vitest run" },
+        dependencies: { next: "16.0.0" },
+        devDependencies: { tailwindcss: "4.0.0" },
+      }),
+    );
+    mkdirSync(join(dir, "app"), { recursive: true });
+    writeFileSync(
+      join(dir, "app", "globals.css"),
+      ":root { --brand: #06b6d4; }\n",
+    );
+    writeFileSync(
+      join(dir, ".gitignore"),
+      "node_modules\n",
+    );
+
+    await init({ cwd: dir, yes: true });
+
+    for (const file of [
+      "AGENTS.md",
+      "CLAUDE.md",
+      ".cursor/rules/prism.mdc",
+      ".github/copilot-instructions.md",
+      "GEMINI.md",
+      ".devin/rules/prism.md",
+    ]) {
+      expect(existsSync(join(dir, file)), file).toBe(true);
+    }
+
+    const agentsMd = readFileSync(join(dir, "AGENTS.md"), "utf8");
+    expect(agentsMd).toContain("<!-- prism:context:start -->");
+    expect(agentsMd).toContain("agent-files-demo");
+    expect(agentsMd).toContain("pnpm dev");
+    expect(agentsMd).toContain("styling/design-tokens");
+
+    const cursorRule = readFileSync(
+      join(dir, ".cursor", "rules", "prism.mdc"),
+      "utf8",
+    );
+    expect(cursorRule.startsWith("---\n")).toBe(true);
+    expect(cursorRule).toContain("alwaysApply: true");
+
+    const gitignore = readFileSync(join(dir, ".gitignore"), "utf8");
+    expect(gitignore).toContain("node_modules");
+    expect(gitignore).toContain(".prism/activity.log");
+
+    // A second init is idempotent for the managed files.
+    await init({ cwd: dir, yes: true });
+    expect(readFileSync(join(dir, "AGENTS.md"), "utf8")).toBe(agentsMd);
+  });
+
+  it("--no-context skips agent files while still writing rules and hooks", async () => {
+    const dir = makeTmpDir("no-context");
+    dirs.push(dir);
+
+    await init({ cwd: dir, yes: true, noContext: true });
+
+    expect(existsSync(rulesPath(dir))).toBe(true);
+    expect(existsSync(join(dir, ".claude", "settings.json"))).toBe(true);
+    expect(existsSync(join(dir, "AGENTS.md"))).toBe(false);
+    expect(existsSync(join(dir, "CLAUDE.md"))).toBe(false);
+  });
+
   it("without --yes/--force, prompts and honors an accepted overwrite", async () => {
     const dir = makeTmpDir("prompt-accept");
     dirs.push(dir);

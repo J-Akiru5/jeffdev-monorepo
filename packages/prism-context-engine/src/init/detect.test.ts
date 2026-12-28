@@ -76,4 +76,48 @@ describe("detectProject", () => {
     const result = detectProject(dir);
     expect(result.tailwindMajor).toBe(4);
   });
+
+  it("collects project metadata: name, description, package manager, scripts and frameworks", () => {
+    const dir = makeTmpDir("metadata");
+    dirs.push(dir);
+    writeFileSync(
+      join(dir, "package.json"),
+      JSON.stringify({
+        name: "acme-app",
+        description: "Acme demo",
+        packageManager: "pnpm@9.1.0",
+        scripts: { dev: "next dev", build: "next build", bogus: 42 },
+        dependencies: { next: "16.0.0", react: "19.0.0" },
+        devDependencies: { tailwindcss: "4.0.0", typescript: "5.9.0" },
+      }),
+    );
+    writeFileSync(join(dir, "tsconfig.json"), "{}");
+    const result = detectProject(dir);
+    expect(result.name).toBe("acme-app");
+    expect(result.description).toBe("Acme demo");
+    expect(result.packageManager).toBe("pnpm");
+    expect(result.hasTypeScript).toBe(true);
+    expect(result.frameworks).toEqual(
+      expect.arrayContaining(["Next.js", "React", "Tailwind CSS", "TypeScript"]),
+    );
+    expect(result.scripts).toEqual({ dev: "next dev", build: "next build" });
+  });
+
+  it("detects package managers from lockfiles when packageManager is absent", () => {
+    const dir = makeTmpDir("lockfile");
+    dirs.push(dir);
+    writeFileSync(join(dir, "package.json"), "{}");
+    writeFileSync(join(dir, "yarn.lock"), "");
+    expect(detectProject(dir).packageManager).toBe("yarn");
+  });
+
+  it("detects non-JavaScript stacks from manifests without package.json", () => {
+    const dir = makeTmpDir("polyglot");
+    dirs.push(dir);
+    writeFileSync(join(dir, "go.mod"), "module example.com/app\n");
+    writeFileSync(join(dir, "pyproject.toml"), "[project]\nname = 'app'\n");
+    const result = detectProject(dir);
+    expect(result.hasPackageJson).toBe(false);
+    expect(result.frameworks).toEqual(expect.arrayContaining(["Go", "Python"]));
+  });
 });

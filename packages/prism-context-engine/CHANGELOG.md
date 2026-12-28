@@ -2,6 +2,44 @@
 
 All notable changes to the Prism CLI will be documented in this file.
 
+## [1.3.0] - 2026-12-28
+
+### Added
+
+- **Native agent context files.** `prism init` and `prism pull` now compile the project context and rules into files today's coding agents load automatically: `AGENTS.md`, `CLAUDE.md`, `.cursor/rules/prism.mdc`, `.github/copilot-instructions.md`, `GEMINI.md`, and `.devin/rules/prism.md`. Shared files use managed `<!-- prism:context:start -->` / `<!-- prism:context:end -->` blocks so hand-written instructions are preserved; frontmatter files are generated for Cursor and Devin. `prism init --no-context` / `prism pull --no-context` opt out.
+- **`prism export`** — regenerate agent instruction files on demand. Supports `--target agents,claude,cursor,copilot,gemini,devin|all`, `--dry-run`, `--json`, and `--check` (CI drift check; exit 1 when a file is missing or stale).
+- **`prism context`** — print the compact project brief (project metadata, stack, package-manager commands, rules, self-check) as Markdown or `--json`, with `--task` relevance ranking and `--max-tokens` budgeting.
+- **Modern local MCP server for `prism serve`.** Uses the SDK's protocol negotiation (up to MCP `2025-11-25`), exposes server `instructions`, reads `.prism/rules.json` live from the project (local-first; `.prism/rules.json` wins over spawning the monorepo full server, pass `--full` to force it), and falls back to the legacy `~/.prism/rules/rules.json` cache only when no project rules exist.
+- **MCP resources, prompts and structured tools.** `prism://context`, `prism://rules`, `prism://rules.json`, `prism://project`, and `prism://rules/{ruleId}` resources; `prism-task-context`, `prism-check-file`, and `prism-review` prompts; `get_context`, `list_rules`, `prism_check_file`, and `list_skills` tools alongside the existing tools, with read-only annotations and `structuredContent` for check/rule JSON.
+- **Modern agent MCP setup.** `prism setup` (alias for `prism ide-setup`) now writes correct, merged MCP configs for Claude Code (`.mcp.json`), Cursor (`.cursor/mcp.json`), VS Code/Copilot (`.vscode/mcp.json`), OpenCode (`opencode.json`), Codex CLI (`.codex/config.toml` or global), Gemini CLI (`.gemini/settings.json`), Windsurf/Devin (`.devin/mcp_config.json`), Claude Desktop and Copilot CLI. Supports `--yes`, `--dry-run`, `--json`, `--scope project|global`, and `--agents`. No cloud login required.
+- **Richer hook payload support.** `prism check --hook` now understands Codex `apply_patch` (Add/Update/Delete File, `@@` hunks, multi-file patches) plus unified diffs, generic edit/write tool aliases (`write_file`, `edit_file`, `replace`, `str_replace_editor`, `create_file`, `notebook_edit`), field aliases (`path`, `filePath`, camelCase old/new, `oldText`/`newText`, `replaceAll`, content aliases), and CWD aliases (`workspace_roots`, `project_dir`). Claude Code PreToolUse now also matches `NotebookEdit`.
+- **Rule schema extensions.** Rules accept optional `includePattern`/`excludePattern` path regexes, `tags`, and `priority`. Rules support inline `prism-disable-next-line`, `prism-disable-line`, and `prism-disable-file` directives with rule IDs or `*`/`all`.
+- **`prism check --json`** for machine-readable standalone results with `status`, counts, findings, and read errors. `prism init` now adds `.prism/activity.log` to `.gitignore`.
+
+### Changed
+
+- Upgraded `@modelcontextprotocol/sdk` to `1.26.0` (matches the workspace lockfile).
+- `prism login --token <token>` now validates and persists credentials to `~/.prism/config.json` and `~/.prism/token`; browser opening uses validated http/https URLs via argv (no shell interpolation).
+- `prism doctor` is local-first aware: reads the package version safely on Node 20, uses `PRISM_API_URL`, recognizes both `PRISM_API_KEY` and tokens without printing any token characters, checks live `.prism/rules.json`, and verifies actual per-agent MCP config paths.
+- `prism status` no longer prints token prefixes.
+- README now documents the modern agent workflow, file outputs, MCP surfaces, and accurate command behavior.
+
+### Fixed
+
+- **Compound extension rules now fire.** Rules with `.test.ts`/`.spec.tsx` extensions (including the demo `testing/no-focused-tests`) match files correctly; `*.test.ts` globs are supported. Default extensions now include Python, Go, Rust, Ruby, PHP, Java/Kotlin, Swift, Dart, C/C++, shell, SQL and GraphQL.
+- **`findRulesPath` no longer treats the user's home `.prism/rules.json` (global cache) as a project rule set**; added an optional `stopDir` boundary.
+- MCP `prism_check` no longer hangs on zero-length regex matches and runs the same rule engine as `prism check` for project rules.
+- Full MCP server startup no longer deadlocks when the child exits 0 during handshake; stdin is only relayed after a server is ready.
+- `.env` loading for the MCP server now only copies allowlisted Prism/provider keys (never `NODE_OPTIONS`, `PATH`, etc.).
+- Delta sync now merges incoming rules/projects/brands/components into the existing cache by id/slug instead of overwriting the cache with only the delta.
+- `prism init` hook help text now reflects the `NotebookEdit` matcher.
+
+### Security
+
+- Prevented arbitrary `.env` key injection into spawned MCP server processes.
+- Removed shell-based browser launching in `prism login`.
+- Masked credentials in `doctor`/`status` output.
+
 ## [1.1.2] - 2026-05-30
 
 ### 🐛 Bug Fixes

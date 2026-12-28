@@ -31,6 +31,66 @@ function readCached(file: string): unknown | null {
   return null;
 }
 
+function listFromPayload(payload: unknown): Array<Record<string, unknown>> {
+  if (Array.isArray(payload)) {
+    return payload.filter(
+      (item): item is Record<string, unknown> =>
+        typeof item === "object" && item !== null,
+    );
+  }
+  if (
+    payload &&
+    typeof payload === "object" &&
+    Array.isArray((payload as { data?: unknown }).data)
+  ) {
+    return ((payload as { data: unknown[] }).data).filter(
+      (item): item is Record<string, unknown> =>
+        typeof item === "object" && item !== null,
+    );
+  }
+  return [];
+}
+
+function itemKey(item: Record<string, unknown>, fallbackIndex: number): string {
+  const candidate = item._id ?? item.id ?? item.slug;
+  if (typeof candidate === "string" || typeof candidate === "number") {
+    return String(candidate);
+  }
+  return `index:${fallbackIndex}`;
+}
+
+/** Upsert delta entries into an existing cached list by id/slug, preserving
+ *  order and never dropping entries that were not in the delta. */
+export function mergeDeltaList(
+  existing: Array<Record<string, unknown>>,
+  incoming: Array<Record<string, unknown>>,
+): Array<Record<string, unknown>> {
+  const merged = new Map<string, Record<string, unknown>>();
+  existing.forEach((item, index) => merged.set(itemKey(item, index), item));
+  incoming.forEach((item, index) => merged.set(itemKey(item, index), item));
+  return [...merged.values()];
+}
+
+function buildRulesMarkdown(
+  ruleList: Array<Record<string, unknown>>,
+): string {
+  const mdLines = [
+    "# Prism Architectural Rules",
+    "",
+    `Synced: ${new Date().toISOString().slice(0, 10)}`,
+    "",
+  ];
+  for (const r of ruleList) {
+    mdLines.push(`## ${(r.name as string) || "Untitled"}`, "");
+    if (r.category) mdLines.push(`**Category:** ${r.category}  `);
+    if (r.priority) mdLines.push(`**Priority:** ${r.priority}  `);
+    if (Array.isArray(r.tags) && r.tags.length)
+      mdLines.push(`**Tags:** ${(r.tags as string[]).join(", ")}  `);
+    mdLines.push("", (r.content as string) || "", "", "---", "");
+  }
+  return mdLines.join("\n");
+}
+
 export async function sync(options?: {
   full?: boolean;
   repo?: string | boolean;
@@ -131,56 +191,47 @@ export async function sync(options?: {
 
     // Sync rules with delta if available
     const syncRules = async (res: Response) => {
-      const rules = await res.json();
-      if (useDelta && rules.data?.length === 0) {
+      const payload = await res.json();
+      const incoming = listFromPayload(payload);
+      if (useDelta && incoming.length === 0) {
         spinner.text = "No new rules since last sync";
-      } else {
-        const ruleList: Array<{
-          id?: string;
-          name?: string;
-          content?: string;
-          category?: string;
-          priority?: number;
-          tags?: string[];
-          pattern?: string;
-          severity?: string;
-          isActive?: boolean;
-          skillsContent?: string;
-        }> = Array.isArray(rules) ? rules : rules.data || [];
-        writeFileSync(
-          join(DATA_DIR, "rules.json"),
-          JSON.stringify(rules, null, 2),
+        return;
+      }
+      let ruleList = incoming;
+      if (useDelta) {
+        const existing =
+          listFromPayload(readCached(join(DATA_DIR, "rules", "rules.json"))) ??
+          [];
+        const existingFallback = listFromPayload(
+          readCached(join(DATA_DIR, "rules.json")),
         );
-        synced.rules = ruleList.length;
-        // Generate rules.md for kitchen + rules/rules.json for serve lite fallback
-        try {
-          if (ruleList.length > 0) {
-            const mdLines = [
-              "# Prism Architectural Rules",
-              "",
-              `Synced: ${new Date().toISOString().slice(0, 10)}`,
-              "",
-            ];
-            for (const r of ruleList) {
-              mdLines.push(`## ${r.name || "Untitled"}`, "");
-              if (r.category) mdLines.push(`**Category:** ${r.category}  `);
-              if (r.priority) mdLines.push(`**Priority:** ${r.priority}  `);
-              if (r.tags?.length)
-                mdLines.push(`**Tags:** ${r.tags.join(", ")}  `);
-              mdLines.push("", r.content || "", "", "---", "");
-            }
-            writeFileSync(join(DATA_DIR, "rules.md"), mdLines.join("\n"));
-            const rulesCacheDir = join(DATA_DIR, "rules");
-            if (!existsSync(rulesCacheDir))
-              mkdirSync(rulesCacheDir, { recursive: true });
-            writeFileSync(
-              join(rulesCacheDir, "rules.json"),
-              JSON.stringify(ruleList, null, 2),
-            );
-          }
-        } catch {
-          /* non-critical */
+        ruleList = mergeDeltaList(
+          existing.length > 0 ? existing : existingFallback,
+          incoming,
+        );
+      }
+      writeFileSync(
+        join(DATA_DIR, "rules.json"),
+        JSON.stringify(ruleList, null, 2),
+      );
+      synced.rules = ruleList.length;
+      // Generate rules.md and rules/rules.json for serve/doctor fallbacks
+      try {
+        if (ruleList.length > 0) {
+          writeFileSync(
+            join(DATA_DIR, "rules.md"),
+            buildRulesMarkdown(ruleList),
+          );
+          const rulesCacheDir = join(DATA_DIR, "rules");
+          if (!existsSync(rulesCacheDir))
+            mkdirSync(rulesCacheDir, { recursive: true });
+          writeFileSync(
+            join(rulesCacheDir, "rules.json"),
+            JSON.stringify(ruleList, null, 2),
+          );
         }
+      } catch {
+        /* non-critical */
       }
     };
 
@@ -209,12 +260,25 @@ export async function sync(options?: {
       const projectsRes = await fetch(url, { headers });
       if (projectsRes.ok) {
         const projects = await projectsRes.json();
-        if (!(useDelta && projects.data?.length === 0)) {
-          writeFileSync(
-            join(DATA_DIR, "projects.json"),
-            JSON.stringify(projects, null, 2),
-          );
-          synced.projects = projects.data?.length || 0;
+        const incoming = listFromPayload(projects);
+        if (!(useDelta && incoming.length === 0)) {
+          if (useDelta) {
+            const existing = listFromPayload(
+              readCached(join(DATA_DIR, "projects.json")),
+            );
+            const merged = mergeDeltaList(existing, incoming);
+            writeFileSync(
+              join(DATA_DIR, "projects.json"),
+              JSON.stringify(merged, null, 2),
+            );
+            synced.projects = merged.length;
+          } else {
+            writeFileSync(
+              join(DATA_DIR, "projects.json"),
+              JSON.stringify(projects, null, 2),
+            );
+            synced.projects = incoming.length;
+          }
         }
       }
     } catch {
@@ -228,12 +292,25 @@ export async function sync(options?: {
       const brandsRes = await fetch(url, { headers });
       if (brandsRes.ok) {
         const brands = await brandsRes.json();
-        if (!(useDelta && brands.data?.length === 0)) {
-          writeFileSync(
-            join(DATA_DIR, "brands.json"),
-            JSON.stringify(brands, null, 2),
-          );
-          synced.brands = brands.data?.length || 0;
+        const incoming = listFromPayload(brands);
+        if (!(useDelta && incoming.length === 0)) {
+          if (useDelta) {
+            const existing = listFromPayload(
+              readCached(join(DATA_DIR, "brands.json")),
+            );
+            const merged = mergeDeltaList(existing, incoming);
+            writeFileSync(
+              join(DATA_DIR, "brands.json"),
+              JSON.stringify(merged, null, 2),
+            );
+            synced.brands = merged.length;
+          } else {
+            writeFileSync(
+              join(DATA_DIR, "brands.json"),
+              JSON.stringify(brands, null, 2),
+            );
+            synced.brands = incoming.length;
+          }
         }
       }
     } catch {
@@ -247,12 +324,25 @@ export async function sync(options?: {
       const compRes = await fetch(url, { headers });
       if (compRes.ok) {
         const comps = await compRes.json();
-        if (!(useDelta && comps.data?.length === 0)) {
-          writeFileSync(
-            join(DATA_DIR, "components.json"),
-            JSON.stringify(comps, null, 2),
-          );
-          synced.components = comps.data?.length || 0;
+        const incoming = listFromPayload(comps);
+        if (!(useDelta && incoming.length === 0)) {
+          if (useDelta) {
+            const existing = listFromPayload(
+              readCached(join(DATA_DIR, "components.json")),
+            );
+            const merged = mergeDeltaList(existing, incoming);
+            writeFileSync(
+              join(DATA_DIR, "components.json"),
+              JSON.stringify(merged, null, 2),
+            );
+            synced.components = merged.length;
+          } else {
+            writeFileSync(
+              join(DATA_DIR, "components.json"),
+              JSON.stringify(comps, null, 2),
+            );
+            synced.components = incoming.length;
+          }
         }
       }
     } catch {

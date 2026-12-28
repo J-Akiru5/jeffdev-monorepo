@@ -11,7 +11,7 @@ export const HOOK_COMMAND =
 
 /** PreToolUse must match every edit tool whose proposed content the engine
  *  can reconstruct (see extractProposedContent in commands/check.ts). */
-export const CLAUDE_PRE_MATCHER = "Write|Edit|MultiEdit";
+export const CLAUDE_PRE_MATCHER = "Write|Edit|MultiEdit|NotebookEdit";
 /** PostToolUse keeps the original, demo-verified matcher byte-identical. */
 export const CLAUDE_POST_MATCHER = "Write|Edit";
 
@@ -80,7 +80,7 @@ function hasPrismHookIn(entries: unknown): boolean {
 /**
  * Wire the Claude Code hooks into `.claude/settings.json`, merging with
  * whatever's already there:
- *   - PreToolUse  (Write|Edit|MultiEdit) — halt a violating write pre-disk
+ *   - PreToolUse  (Write|Edit|MultiEdit|NotebookEdit) — halt a violating write pre-disk
  *   - PostToolUse (Write|Edit)           — original safety net, unchanged
  *   - Stop                               — refuse session end on violations
  * Never overwrites an existing key — only appends the Pass entry for each

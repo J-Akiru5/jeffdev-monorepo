@@ -1,4 +1,4 @@
-import { describe, it, expect } from "vitest";
+import { describe, it, expect, afterAll } from "vitest";
 import {
   parseRuleSet,
   findRulesPath,
@@ -8,7 +8,7 @@ import {
 } from "./parse.js";
 import { mkdirSync, rmSync, writeFileSync } from "fs";
 import { join } from "path";
-import { tmpdir } from "os";
+import { homedir, tmpdir } from "os";
 
 const VALID = JSON.stringify({
   version: 1,
@@ -174,33 +174,191 @@ describe("parseRuleSet", () => {
       "properties",
     );
   });
+
+  it("accepts optional path filters, tags and priority and ignores unknown fields", () => {
+    const parsed = parseRuleSet(
+      JSON.stringify({
+        version: 1,
+        rules: [
+          {
+            id: "styling/buttons",
+            category: "styling",
+            severity: "warn",
+            instruction: "Use tokens.",
+            includePattern: "^src/components/",
+            excludePattern: "\\.stories\\.tsx$",
+            tags: [" ui ", "buttons"],
+            priority: 5,
+            someFutureField: { nested: true },
+            check: { type: "forbidden_pattern", pattern: "#bad" },
+          },
+        ],
+      }),
+    );
+    const rule = parsed.rules[0]!;
+    expect(parsed.version).toBe(1);
+    expect(rule.includePattern).toBe("^src/components/");
+    expect(rule.excludePattern).toBe("\\.stories\\.tsx$");
+    expect(rule.tags).toEqual(["ui", "buttons"]);
+    expect(rule.priority).toBe(5);
+    expect("someFutureField" in rule).toBe(false);
+  });
+
+  it("preserves glob extensions and normalizes plain ones", () => {
+    const parsed = parseRuleSet(
+      JSON.stringify({
+        version: 1,
+        rules: [
+          {
+            id: "tests/focused",
+            category: "testing",
+            extensions: ["*.spec.ts", "TEST.TSX", ".d.ts"],
+            check: { type: "forbidden_pattern", pattern: "x" },
+          },
+        ],
+      }),
+    );
+    expect(parsed.rules[0]!.extensions).toEqual([
+      "*.spec.ts",
+      ".test.tsx",
+      ".d.ts",
+    ]);
+  });
+
+  it("rejects invalid includePattern and excludePattern regexes", () => {
+    for (const field of ["includePattern", "excludePattern"] as const) {
+      expectParseError(
+        {
+          version: 1,
+          rules: [
+            {
+              id: "a",
+              category: "styling",
+              [field]: "([",
+              check: { type: "forbidden_pattern", pattern: "x" },
+            },
+          ],
+        },
+        field,
+      );
+    }
+  });
+
+  it("rejects invalid tags and priority", () => {
+    expectParseError(
+      {
+        version: 1,
+        rules: [
+          {
+            id: "a",
+            category: "styling",
+            tags: ["ok", " "],
+            check: { type: "forbidden_pattern", pattern: "x" },
+          },
+        ],
+      },
+      "tags",
+    );
+    expectParseError(
+      {
+        version: 1,
+        rules: [
+          {
+            id: "a",
+            category: "styling",
+            tags: "ui",
+            check: { type: "forbidden_pattern", pattern: "x" },
+          },
+        ],
+      },
+      "tags",
+    );
+    expectParseError(
+      {
+        version: 1,
+        rules: [
+          {
+            id: "a",
+            category: "styling",
+            priority: "high",
+            check: { type: "forbidden_pattern", pattern: "x" },
+          },
+        ],
+      },
+      "priority",
+    );
+  });
 });
 
 describe("findRulesPath", () => {
-  const base = join(tmpdir(), `prism-rules-path-${Date.now()}`);
+  const root = join(
+    tmpdir(),
+    `prism-rules-path-${process.pid}-${Date.now()}`,
+  );
+
+  afterAll(() => {
+    rmSync(root, { recursive: true, force: true });
+  });
 
   it("walks up to the nearest .prism/rules.json", () => {
+    const base = join(root, "nearest");
     mkdirSync(join(base, ".prism"), { recursive: true });
     mkdirSync(join(base, "deep", "deeper"), { recursive: true });
     writeFileSync(join(base, ".prism", "rules.json"), VALID);
 
-    const found = findRulesPath(join(base, "deep", "deeper"));
-    expect(found).toBe(join(base, ".prism", "rules.json"));
+    const start = join(base, "deep", "deeper");
+    expect(findRulesPath(start)).toBe(join(base, ".prism", "rules.json"));
+    expect(findRulesPath(start, base)).toBe(join(base, ".prism", "rules.json"));
+  });
 
-    const orphan = join(tmpdir(), `prism-none-${Date.now()}`);
+  it("stops at stopDir and never inspects ancestors above it", () => {
+    const outer = join(root, "boundary");
+    mkdirSync(join(outer, ".prism"), { recursive: true });
+    writeFileSync(join(outer, ".prism", "rules.json"), VALID);
+
+    const project = join(outer, "project");
+    const deep = join(project, "src");
+    mkdirSync(deep, { recursive: true });
+
+    // stopDir is inclusive: the boundary itself is still checked.
+    expect(findRulesPath(deep, outer)).toBe(join(outer, ".prism", "rules.json"));
+    expect(findRulesPath(deep, project)).toBeNull();
+
+    // Non-ancestor stopDir inspects nothing.
+    const elsewhere = join(root, "elsewhere");
+    mkdirSync(elsewhere, { recursive: true });
+    expect(findRulesPath(elsewhere, project)).toBeNull();
+  });
+
+  it("checks stopDir when it equals startDir", () => {
+    const dir = join(root, "equal-with-rules");
+    mkdirSync(join(dir, ".prism"), { recursive: true });
+    writeFileSync(join(dir, ".prism", "rules.json"), VALID);
+    expect(findRulesPath(dir, dir)).toBe(join(dir, ".prism", "rules.json"));
+
+    const empty = join(root, "equal-empty");
+    mkdirSync(empty, { recursive: true });
+    expect(findRulesPath(empty, empty)).toBeNull();
+  });
+
+  it("does not treat the user's home directory .prism cache as project rules", () => {
+    // An orphan under tmpdir (which may itself live under the home dir)
+    // must not walk up into ~/.prism/rules.json.
+    const orphan = join(root, "orphan", "nested");
     mkdirSync(orphan, { recursive: true });
     expect(findRulesPath(orphan)).toBeNull();
+    expect(findRulesPath(orphan, join(root, "orphan"))).toBeNull();
+  });
 
-    rmSync(base, { recursive: true, force: true });
-    rmSync(orphan, { recursive: true, force: true });
+  it("does not inspect the home directory itself as a project root", () => {
+    expect(findRulesPath(homedir())).toBeNull();
   });
 
   it("loadRuleSet reads and validates the file", () => {
-    const dir = join(tmpdir(), `prism-load-${Date.now()}`);
+    const dir = join(root, "load");
     mkdirSync(dir, { recursive: true });
     const file = join(dir, "rules.json");
     writeFileSync(file, VALID);
     expect(loadRuleSet(file).rules).toHaveLength(2);
-    rmSync(dir, { recursive: true, force: true });
   });
 });

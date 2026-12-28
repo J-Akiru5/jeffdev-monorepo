@@ -1,5 +1,6 @@
 import { existsSync, readFileSync } from "fs";
-import { dirname, join, resolve } from "path";
+import { homedir } from "os";
+import { dirname, isAbsolute, join, relative, resolve, sep } from "path";
 import type {
   CheckBlock,
   PrismRule,
@@ -39,8 +40,15 @@ export function ruleSeverity(rule: PrismRule): RuleSeverity {
 }
 
 export function normalizeExtension(ext: string): string {
-  const lowered = ext.toLowerCase();
-  return lowered.startsWith(".") ? lowered : `.${lowered}`;
+  const lowered = ext.trim().toLowerCase();
+  if (
+    lowered.startsWith(".") ||
+    lowered.startsWith("*") ||
+    lowered.startsWith("?")
+  ) {
+    return lowered;
+  }
+  return `.${lowered}`;
 }
 
 export function parseRuleSet(raw: string): RuleSet {
@@ -117,6 +125,48 @@ function validateRule(entry: unknown, index: number): PrismRule {
     extensions = (rule.extensions as string[]).map(normalizeExtension);
   }
 
+  let pathFilters: {
+    includePattern?: string;
+    excludePattern?: string;
+  } = {};
+  for (const field of ["includePattern", "excludePattern"] as const) {
+    const value = rule[field];
+    if (value === undefined) continue;
+    if (typeof value !== "string" || value.length === 0) {
+      throw new RulesParseError(`${label}.${field} must be a non-empty string`);
+    }
+    try {
+      new RegExp(value);
+    } catch (err) {
+      throw new RulesParseError(
+        `${label}.${field} does not compile: ${(err as Error).message}`,
+      );
+    }
+    pathFilters = { ...pathFilters, [field]: value };
+  }
+
+  let tags: string[] | undefined;
+  if (rule.tags !== undefined) {
+    if (
+      !Array.isArray(rule.tags) ||
+      rule.tags.some((t) => typeof t !== "string" || t.trim() === "")
+    ) {
+      throw new RulesParseError(`${label}.tags must be an array of strings`);
+    }
+    tags = (rule.tags as string[]).map((t) => t.trim());
+  }
+
+  let priority: number | undefined;
+  if (rule.priority !== undefined) {
+    if (
+      typeof rule.priority !== "number" ||
+      !Number.isFinite(rule.priority)
+    ) {
+      throw new RulesParseError(`${label}.priority must be a finite number`);
+    }
+    priority = rule.priority;
+  }
+
   let check: CheckBlock | undefined;
   if (rule.check !== undefined && rule.check !== null) {
     check = validateCheck(id, rule.check);
@@ -135,6 +185,14 @@ function validateRule(entry: unknown, index: number): PrismRule {
   if (extensions !== undefined) {
     parsed.extensions = extensions;
   }
+  if (pathFilters.includePattern !== undefined) {
+    parsed.includePattern = pathFilters.includePattern;
+  }
+  if (pathFilters.excludePattern !== undefined) {
+    parsed.excludePattern = pathFilters.excludePattern;
+  }
+  if (tags !== undefined) parsed.tags = tags;
+  if (priority !== undefined) parsed.priority = priority;
   if (check !== undefined) {
     parsed.check = check;
   }
@@ -391,11 +449,48 @@ function validateArbitraryValue(
   return out;
 }
 
-export function findRulesPath(startDir: string): string | null {
+function samePath(a: string, b: string): boolean {
+  return (
+    a === b ||
+    (process.platform === "win32" && a.toLowerCase() === b.toLowerCase())
+  );
+}
+
+function isWithinBoundary(dir: string, boundary: string): boolean {
+  const normalize = (p: string) =>
+    process.platform === "win32" ? p.toLowerCase() : p;
+  const rel = relative(normalize(boundary), normalize(dir));
+  return (
+    rel === "" ||
+    (rel !== ".." && !rel.startsWith(`..${sep}`) && !isAbsolute(rel))
+  );
+}
+
+/**
+ * Walk upward from startDir looking for `.prism/rules.json`.
+ *
+ * - `stopDir`, when provided, is an inclusive boundary: stopDir itself is
+ *   checked, but no directory above it is ever inspected. If stopDir is not
+ *   an ancestor of startDir, nothing is inspected and null is returned.
+ * - The user's home directory is never treated as a project root: its
+ *   `.prism/rules.json` is the global legacy cache, so the walk stops before
+ *   inspecting the home directory itself.
+ */
+export function findRulesPath(
+  startDir: string,
+  stopDir?: string,
+): string | null {
+  const home = resolve(homedir());
+  const stop = stopDir !== undefined ? resolve(stopDir) : null;
   let dir = resolve(startDir);
+
+  if (stop !== null && !isWithinBoundary(dir, stop)) return null;
+
   for (;;) {
+    if (samePath(dir, home)) return null;
     const candidate = join(dir, ".prism", "rules.json");
     if (existsSync(candidate)) return candidate;
+    if (stop !== null && samePath(dir, stop)) return null;
     const parent = dirname(dir);
     if (parent === dir) return null;
     dir = parent;

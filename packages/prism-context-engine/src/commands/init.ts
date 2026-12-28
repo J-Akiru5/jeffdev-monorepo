@@ -23,15 +23,23 @@ import {
 import { extractTokens } from "../init/tokens.js";
 import { generateRuleSet } from "../init/generate-rules.js";
 import {
+  CLAUDE_POST_MATCHER,
+  CLAUDE_PRE_MATCHER,
+  HOOK_COMMAND,
   wireAntigravityHook,
   wireClaudeHook,
   wireCursorHook,
   type AgentWireResult,
 } from "../init/hook.js";
+import { compileAgentFiles } from "../context/agent-files.js";
+import { buildProjectContext } from "../rules/context.js";
+import { ensureGitignoreEntry } from "../init/gitignore.js";
 
 export interface InitOptions {
   yes?: boolean;
   force?: boolean;
+  /** Skip generating AGENTS.md, CLAUDE.md, Cursor rules and other native files. */
+  noContext?: boolean;
   /** Internal — lets tests point init() at a fixture directory instead of
    *  the real process.cwd(). Not exposed as a CLI flag. */
   cwd?: string;
@@ -62,6 +70,43 @@ export async function init(options: InitOptions = {}): Promise<void> {
     ["Antigravity", wireAntigravityHook(cwd)],
   ] as Array<[string, AgentWireResult]>) {
     printAgentHookResult(agent, result);
+  }
+
+  // Native agent instruction files: modern coding agents load AGENTS.md,
+  // CLAUDE.md, Cursor rules, Copilot instructions, GEMINI.md and Devin rules
+  // automatically — no MCP client required.
+  if (!options.noContext) {
+    const context = rulesWritten
+      ? buildProjectContext(cwd, {
+          ruleSet,
+          rulesPath,
+          detection,
+        })
+      : buildProjectContext(cwd, { detection });
+    const fileResults = compileAgentFiles(cwd, context);
+    const changed = fileResults.filter((r) => r.outcome !== "unchanged");
+    if (changed.length === 0) {
+      console.log(
+        `${chalk.green("✓")} Agent context files already up to date (${fileResults.length} files)`,
+      );
+    } else {
+      console.log(
+        `${chalk.green("✓")} Wrote Prism context to ${changed.length} agent file(s):`,
+      );
+      for (const result of changed) {
+        console.log(
+          chalk.dim(`    ${result.outcome}: ${result.path}`),
+        );
+      }
+    }
+    console.log("");
+  }
+
+  const ignoreOutcome = ensureGitignoreEntry(cwd, ".prism/activity.log");
+  if (ignoreOutcome !== "unchanged") {
+    console.log(
+      chalk.dim(`  Added .prism/activity.log to .gitignore (${ignoreOutcome})`),
+    );
   }
 
   printSummary(ruleSet, rulesWritten, rulesPath);
@@ -203,17 +248,17 @@ function printHookResult(result: ReturnType<typeof wireClaudeHook>): void {
       );
       console.log(
         chalk.dim(
-          '  { "hooks": { "PreToolUse": [{ "matcher": "Write|Edit|MultiEdit", "hooks": [{ "type": "command", "command": "npx @prism-engine/cli check --hook --format claude-code" }] }],',
+          `  { "hooks": { "PreToolUse": [{ "matcher": "${CLAUDE_PRE_MATCHER}", "hooks": [{ "type": "command", "command": "${HOOK_COMMAND}" }] }],`,
         ),
       );
       console.log(
         chalk.dim(
-          '              "PostToolUse": [{ "matcher": "Write|Edit", "hooks": [{ "type": "command", "command": "npx @prism-engine/cli check --hook --format claude-code" }] }],',
+          `              "PostToolUse": [{ "matcher": "${CLAUDE_POST_MATCHER}", "hooks": [{ "type": "command", "command": "${HOOK_COMMAND}" }] }],`,
         ),
       );
       console.log(
         chalk.dim(
-          '              "Stop": [{ "hooks": [{ "type": "command", "command": "npx @prism-engine/cli check --hook --format claude-code" }] }] } }',
+          `              "Stop": [{ "hooks": [{ "type": "command", "command": "${HOOK_COMMAND}" }] }] } }`,
         ),
       );
       break;
