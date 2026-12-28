@@ -169,9 +169,9 @@ function containsManagedBlock(content: string): boolean {
 function stableManagedContent(existing: string, block: string): string {
   const normalizedBlock = `${block}\n`;
   const start = existing.indexOf(CONTEXT_BLOCK_START);
-  const end = existing.indexOf(CONTEXT_BLOCK_END, start + 1);
+  const end = existing.lastIndexOf(CONTEXT_BLOCK_END);
 
-  if (start !== -1 && end !== -1) {
+  if (start !== -1 && end > start) {
     const endExclusive = end + CONTEXT_BLOCK_END.length;
     const before = existing.slice(0, start);
     const after = existing.slice(endExclusive);

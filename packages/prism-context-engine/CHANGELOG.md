@@ -12,7 +12,7 @@ All notable changes to the Prism CLI will be documented in this file.
 - **Modern local MCP server for `prism serve`.** Uses the SDK's protocol negotiation (up to MCP `2025-11-25`), exposes server `instructions`, reads `.prism/rules.json` live from the project (local-first; `.prism/rules.json` wins over spawning the monorepo full server, pass `--full` to force it), and falls back to the legacy `~/.prism/rules/rules.json` cache only when no project rules exist.
 - **MCP resources, prompts and structured tools.** `prism://context`, `prism://rules`, `prism://rules.json`, `prism://project`, and `prism://rules/{ruleId}` resources; `prism-task-context`, `prism-check-file`, and `prism-review` prompts; `get_context`, `list_rules`, `prism_check_file`, and `list_skills` tools alongside the existing tools, with read-only annotations and `structuredContent` for check/rule JSON.
 - **Modern agent MCP setup.** `prism setup` (alias for `prism ide-setup`) now writes correct, merged MCP configs for Claude Code (`.mcp.json`), Cursor (`.cursor/mcp.json`), VS Code/Copilot (`.vscode/mcp.json`), OpenCode (`opencode.json`), Codex CLI (`.codex/config.toml` or global), Gemini CLI (`.gemini/settings.json`), Windsurf/Devin (`.devin/mcp_config.json`), Claude Desktop and Copilot CLI. Supports `--yes`, `--dry-run`, `--json`, `--scope project|global`, and `--agents`. No cloud login required.
-- **Richer hook payload support.** `prism check --hook` now understands Codex `apply_patch` (Add/Update/Delete File, `@@` hunks, multi-file patches) plus unified diffs, generic edit/write tool aliases (`write_file`, `edit_file`, `replace`, `str_replace_editor`, `create_file`, `notebook_edit`), field aliases (`path`, `filePath`, camelCase old/new, `oldText`/`newText`, `replaceAll`, content aliases), and CWD aliases (`workspace_roots`, `project_dir`). Claude Code PreToolUse now also matches `NotebookEdit`.
+- **Richer hook payload support.** `prism check --hook` now understands Codex `apply_patch` (Add/Update/Delete File, `@@` hunks, pure insertions, multi-file patches) plus unified diffs, generic edit/write tool aliases (`write_file`, `edit_file`, `replace`, `str_replace_editor`, `create_file`), field aliases (`path`, `filePath`, camelCase old/new, `oldText`/`newText`, `replaceAll`, content aliases), and CWD aliases (`workspace_roots`, `project_dir`).
 - **Rule schema extensions.** Rules accept optional `includePattern`/`excludePattern` path regexes, `tags`, and `priority`. Rules support inline `prism-disable-next-line`, `prism-disable-line`, and `prism-disable-file` directives with rule IDs or `*`/`all`.
 - **`prism check --json`** for machine-readable standalone results with `status`, counts, findings, and read errors. `prism init` now adds `.prism/activity.log` to `.gitignore`.
 
@@ -32,13 +32,23 @@ All notable changes to the Prism CLI will be documented in this file.
 - Full MCP server startup no longer deadlocks when the child exits 0 during handshake; stdin is only relayed after a server is ready.
 - `.env` loading for the MCP server now only copies allowlisted Prism/provider keys (never `NODE_OPTIONS`, `PATH`, etc.).
 - Delta sync now merges incoming rules/projects/brands/components into the existing cache by id/slug instead of overwriting the cache with only the delta.
-- `prism init` hook help text now reflects the `NotebookEdit` matcher.
+- `prism init` hook help text mirrors the current Claude matcher constants.
+- `prism serve` honors `CLAUDE_PROJECT_DIR` / `PRISM_PROJECT_DIR` for both local-first detection and the local MCP server's project root.
+- Path-scoped rule regexes (`includePattern`/`excludePattern`, including `required_import.includePattern`) now match project-root-relative paths even when callers pass absolute paths (CLI, hooks, MCP).
+- Codex `apply_patch` / unified-diff hunks handle pure insertions (line numbers or anchor) and line-clean deletions, and isolate per-file failures so one failed file does not disable checking other files in the same patch.
+- Invalid `.prism/rules.json` files surface parse errors in `prism context` / `prism export` / `prism init` instead of being treated as "no rules"; `prism export` fails closed (exit 2) without touching files.
+- Context block markers embedded in project/rule text are neutralized; managed-block replacement uses the final end marker.
+- Codex TOML: validates the existing `[mcp_servers.prism]` section (command/args) and reports invalid sections instead of assuming healthy, and the lightweight TOML validator ignores brackets inside multiline strings.
+- `prism login` exits non-zero when a token cannot be saved; `~/.prism/config.json` is written atomically with `0600` permissions (directory `0700` where supported); Windows browser launch uses `explorer.exe` argv (no cmd shell).
+- `prism_check` code-only checks now recognize glob extension rules (e.g. `*.tsx`).
 
 ### Security
 
 - Prevented arbitrary `.env` key injection into spawned MCP server processes.
+- Project-local `.env` files may only supply allowlisted credentials; endpoint/routing overrides (`PRISM_API_URL`, `*_ENDPOINT`, `SUPABASE_URL`, `MONGODB_URI`, etc.) are only loaded from the user-owned `~/.prism/.env`.
 - Removed shell-based browser launching in `prism login`.
 - Masked credentials in `doctor`/`status` output.
+- Hardened credential storage permissions for `~/.prism/config.json` and `~/.prism/token`.
 
 ## [1.1.2] - 2026-05-30
 

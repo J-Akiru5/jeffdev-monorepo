@@ -67,7 +67,13 @@ const MCP_SERVER_BUILT = join(
 // Only Prism/cloud-provider keys are copied from local .env files into the
 // server process. Loading arbitrary keys (NODE_OPTIONS, PATH, ...) from a
 // project .env would let a repo influence the spawned Node process.
-const ENV_KEY_ALLOWLIST = new Set([
+//
+// Trust boundary: the user-owned `~/.prism/.env` may set endpoints and keys.
+// Project-local `.env` files (cwd, project dir, monorepo root) come from the
+// repository being opened, so they may only supply credentials — never
+// routing/endpoint overrides such as PRISM_API_URL, *_ENDPOINT, *_BASE_URL or
+// Supabase/Mongo URLs that could redirect existing credentials elsewhere.
+const USER_ENV_KEY_ALLOWLIST = new Set([
   "MONGODB_URI",
   "GEMINI_API_KEY",
   "GOOGLE_GEMINI_API_KEY",
@@ -76,7 +82,7 @@ const ENV_KEY_ALLOWLIST = new Set([
   "AZURE_OPENAI_API_KEY",
   "AZURE_OPENAI_ENDPOINT",
 ]);
-const ENV_KEY_PREFIXES = [
+const USER_ENV_KEY_PREFIXES = [
   "PRISM_",
   "SUPABASE_",
   "NEXT_PUBLIC_SUPABASE_",
@@ -88,19 +94,48 @@ const ENV_KEY_PREFIXES = [
   "COSMOS_",
   "UPSTASH_",
 ];
+const PROJECT_ENV_KEY_ALLOWLIST = new Set([
+  "PRISM_API_KEY",
+  "PRISM_TOKEN",
+  "GEMINI_API_KEY",
+  "GOOGLE_GEMINI_API_KEY",
+  "OPENAI_API_KEY",
+  "ANTHROPIC_API_KEY",
+  "AZURE_OPENAI_API_KEY",
+]);
 
-export function isAllowedEnvKey(key: string): boolean {
-  if (ENV_KEY_ALLOWLIST.has(key)) return true;
-  return ENV_KEY_PREFIXES.some((prefix) => key.startsWith(prefix));
+export type EnvKeySource = "user" | "project";
+
+export function isAllowedEnvKey(
+  key: string,
+  source: EnvKeySource = "user",
+): boolean {
+  if (source === "project") return PROJECT_ENV_KEY_ALLOWLIST.has(key);
+  if (USER_ENV_KEY_ALLOWLIST.has(key)) return true;
+  return USER_ENV_KEY_PREFIXES.some((prefix) => key.startsWith(prefix));
+}
+
+/** Project root the local MCP server should serve. Honors CLAUDE_PROJECT_DIR
+ *  and PRISM_PROJECT_DIR set by agent harnesses, else cwd. */
+export function resolveServeProjectDir(
+  env: NodeJS.ProcessEnv = process.env,
+): string {
+  const claudeDir = env.CLAUDE_PROJECT_DIR?.trim();
+  if (claudeDir) return claudeDir;
+  const prismDir = env.PRISM_PROJECT_DIR?.trim();
+  if (prismDir) return prismDir;
+  return process.cwd();
 }
 
 function loadEnvFile(): void {
-  const envPaths = [
-    join(homedir(), ".prism", ".env"), // user-local
-    join(process.cwd(), ".env"), // project-local
-    join(__dirname, "..", "..", "..", "..", ".env"), // monorepo root
+  const projectDir = resolveServeProjectDir();
+  const envSources: Array<{ path: string; source: EnvKeySource }> = [
+    { path: join(homedir(), ".prism", ".env"), source: "user" }, // user-local
+    { path: join(process.cwd(), ".env"), source: "project" }, // project-local
+    { path: join(projectDir, ".env"), source: "project" },
+    { path: join(__dirname, "..", "..", "..", "..", ".env"), source: "project" }, // monorepo root
   ];
-  for (const envPath of envPaths) {
+  for (const { path: envPath, source } of envSources) {
     if (!existsSync(envPath)) continue;
     try {
       const content = readFileSync(envPath, "utf-8");
@@ -110,7 +145,7 @@ function loadEnvFile(): void {
         const eqIdx = trimmed.indexOf("=");
         if (eqIdx === -1) continue;
         const key = trimmed.slice(0, eqIdx).trim();
-        if (!isAllowedEnvKey(key)) continue;
+        if (!isAllowedEnvKey(key, source)) continue;
         let val = trimmed.slice(eqIdx + 1).trim();
         if (
           (val.startsWith('"') && val.endsWith('"')) ||
@@ -152,7 +187,7 @@ export async function serve(options: ServeOptions): Promise<void> {
   if (!options.full) {
     let localRulesPath: string | null = null;
     try {
-      localRulesPath = findRulesPath(process.cwd());
+      localRulesPath = findRulesPath(resolveServeProjectDir());
     } catch {
       localRulesPath = null;
     }
@@ -286,7 +321,10 @@ async function tryFullServer(): Promise<ChildProcess | null> {
         child.stderr!.off("data", onProbeData);
         resolve(value);
       };
-      const timeout = setTimeout(() => finish(child.exitCode === null), 5000);
+      // A child that neither exits nor reports ready within the handshake
+      // window is not considered ready; fall back to the local server instead
+      // of leaving a hung MCP handshake in place.
+      const timeout = setTimeout(() => finish(false), 5000);
       child.stderr!.on("data", onProbeData);
       child.on("error", () => finish(false));
       child.on("exit", () => {
@@ -367,7 +405,7 @@ async function runLiteServer(): Promise<void> {
   }
 
   const server = createLocalServer({
-    cwd: process.cwd(),
+    cwd: resolveServeProjectDir(),
     legacyRules: rules,
     version: getPackageVersion(),
   });

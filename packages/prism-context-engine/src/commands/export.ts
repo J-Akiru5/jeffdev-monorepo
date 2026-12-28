@@ -60,6 +60,13 @@ export async function exportAgentFiles(
   }
 
   const context = buildProjectContext(cwd);
+  if (context.rulesError) {
+    const message = `Cannot export agent files: .prism/rules.json could not be parsed (${context.rulesError}). Left files untouched.`;
+    if (options.json) console.log(JSON.stringify({ error: message }));
+    else console.error(chalk.red(`prism export: ${message}`));
+    process.exitCode = 2;
+    return;
+  }
   let results: AgentFileResult[];
   if (options.check) {
     results = checkAgentFiles(cwd, context, { targets });

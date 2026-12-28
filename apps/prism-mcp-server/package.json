@@ -24,7 +24,7 @@
     "@google/generative-ai": "^0.24.1",
     "@syntaxure-labs/db": "workspace:*",
     "@syntaxure/supabase": "workspace:*",
-    "@modelcontextprotocol/sdk": "1.12.1",
+    "@modelcontextprotocol/sdk": "1.26.0",
     "gpt-tokenizer": "^3.4.0",
     "openai": "^6.15.0",
     "zod": "^4.2.1"

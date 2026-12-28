@@ -73,5 +73,10 @@ export async function contextCommand(
         "No .prism/rules.json found in this directory tree. Run `prism init` to generate one.",
       ),
     );
+  } else if (base.rulesError) {
+    console.error(
+      chalk.red(`prism context: .prism/rules.json could not be parsed: ${base.rulesError}`),
+    );
+    process.exitCode = 2;
   }
 }

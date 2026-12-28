@@ -1,6 +1,7 @@
-import { readFileSync, writeFileSync, mkdirSync, existsSync } from "fs";
+import { chmodSync, existsSync, mkdirSync, readFileSync } from "fs";
 import { join } from "path";
 import { homedir } from "os";
+import { atomicWriteFileSync } from "./util/atomic-write.js";
 
 const CONFIG_DIR = join(homedir(), ".prism");
 const CONFIG_FILE = join(CONFIG_DIR, "config.json");
@@ -24,8 +25,20 @@ export function loadConfig(): PrismConfig {
 
 export function saveConfig(partial: Partial<PrismConfig>): void {
   const config = { ...loadConfig(), ...partial };
-  if (!existsSync(CONFIG_DIR)) mkdirSync(CONFIG_DIR, { recursive: true });
-  writeFileSync(CONFIG_FILE, JSON.stringify(config, null, 2));
+  if (!existsSync(CONFIG_DIR)) {
+    mkdirSync(CONFIG_DIR, { recursive: true, mode: 0o700 });
+  }
+  try {
+    chmodSync(CONFIG_DIR, 0o700);
+  } catch {
+    /* POSIX permissions unavailable (e.g. Windows) */
+  }
+  atomicWriteFileSync(CONFIG_FILE, JSON.stringify(config, null, 2));
+  try {
+    chmodSync(CONFIG_FILE, 0o600);
+  } catch {
+    /* ignore */
+  }
 }
 
 export function isAuthenticated(): boolean {

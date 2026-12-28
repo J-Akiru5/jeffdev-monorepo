@@ -34,7 +34,7 @@ import {
   selectRulesForTask,
   type ProjectContextData,
 } from "../rules/context.js";
-import { checkContent } from "../rules/engine.js";
+import { checkContent, fileMatchesExtensions } from "../rules/engine.js";
 import { findRulesPath, loadRuleSet, ruleSeverity } from "../rules/parse.js";
 import type { Finding, PrismRule, RuleSet } from "../rules/types.js";
 import { getPackageVersion } from "../version.js";
@@ -758,8 +758,8 @@ export function createLocalServer(options: LocalServerOptions = {}): Server {
       if (
         rule.extensions &&
         rule.extensions.length > 0 &&
-        !rule.extensions.some((ext) =>
-          commonExtensions.has(ext.toLowerCase()),
+        !Array.from(commonExtensions).some((ext) =>
+          fileMatchesExtensions(`snippet${ext}`, rule.extensions!),
         )
       ) {
         continue;
@@ -833,8 +833,14 @@ export function createLocalServer(options: LocalServerOptions = {}): Server {
     }
     if (category) rules = rules.filter((r) => r.category === category);
 
+    const projectRoot = rulesPath ? dirname(dirname(rulesPath)) : undefined;
     const findings: Finding[] = effectivePath
-      ? checkContent(effectivePath, code, { version: ruleSet.version, rules })
+      ? checkContent(
+          effectivePath,
+          code,
+          { version: ruleSet.version, rules },
+          projectRoot,
+        )
       : checkSnippetAgainstRules(code, rules);
     const violations = findings.map((f) => ({
       ...f,

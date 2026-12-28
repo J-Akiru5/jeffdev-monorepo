@@ -165,6 +165,8 @@ export interface ProjectContextData {
   root: string;
   rulesPath: string | null;
   ruleSet: RuleSet | null;
+  /** Set when a `.prism/rules.json` exists but could not be parsed. */
+  rulesError?: string;
   detection: ProjectDetection;
   name?: string;
   description?: string;
@@ -244,14 +246,17 @@ export function buildProjectContext(
   const detection = options.detection ?? detectProject(cwd);
   let rulesPath: string | null = options.rulesPath ?? null;
   let ruleSet: RuleSet | null = options.ruleSet ?? null;
+  let rulesError: string | undefined;
 
   if (options.ruleSet === undefined) {
     if (!rulesPath) rulesPath = findRulesPath(cwd);
     if (rulesPath) {
       try {
         ruleSet = loadRuleSet(rulesPath);
-      } catch {
+      } catch (err) {
         ruleSet = null;
+        rulesError =
+          err instanceof Error ? err.message : String(err);
       }
     }
   }
@@ -267,6 +272,7 @@ export function buildProjectContext(
     root: cwd,
     rulesPath,
     ruleSet,
+    ...(rulesError ? { rulesError } : {}),
     detection,
     name: detection.name,
     description: detection.description,
@@ -340,7 +346,12 @@ export function renderContextMarkdown(
   }
 
   const rules = context.ruleSet?.rules ?? [];
-  if (rules.length === 0) {
+  if (context.rulesError) {
+    lines.push(
+      `**Rules:** Could not parse \`.prism/rules.json\`: ${truncate(normalizeWhitespace(context.rulesError), 200)}`,
+      "",
+    );
+  } else if (rules.length === 0) {
     lines.push(
       "**Rules:** No `.prism/rules.json` rule set is configured yet. Run `prism init` in this project to generate one.",
       "",
@@ -389,11 +400,17 @@ export function renderRuleSetMarkdown(ruleSet: RuleSet | null): string {
   return `${lines.join("\n")}\n`;
 }
 
+function neutralizeContextMarkers(text: string): string {
+  return text
+    .replaceAll(CONTEXT_BLOCK_START, "<!-- prism:context.start -->")
+    .replaceAll(CONTEXT_BLOCK_END, "<!-- prism:context.end -->");
+}
+
 export function wrapContextBlock(markdown: string): string {
   return [
     CONTEXT_BLOCK_START,
     CONTEXT_BLOCK_NOTICE,
-    markdown.trimEnd(),
+    neutralizeContextMarkers(markdown).trimEnd(),
     CONTEXT_BLOCK_END,
   ].join("\n");
 }
@@ -404,10 +421,10 @@ export function wrapContextBlock(markdown: string): string {
  */
 export function upsertManagedBlock(existing: string, block: string): string {
   const start = existing.indexOf(CONTEXT_BLOCK_START);
-  const end = existing.indexOf(CONTEXT_BLOCK_END, start + 1);
+  const end = existing.lastIndexOf(CONTEXT_BLOCK_END);
   const bareBlock = block.endsWith("\n") ? block.slice(0, -1) : block;
 
-  if (start !== -1 && end !== -1) {
+  if (start !== -1 && end > start) {
     const endExclusive = end + CONTEXT_BLOCK_END.length;
     const before = existing.slice(0, start);
     const after = existing.slice(endExclusive);
@@ -459,6 +476,7 @@ export function contextToJson(context: ProjectContextData): Record<string, unkno
   return {
     root: context.root,
     rulesPath: context.rulesPath,
+    ...(context.rulesError ? { rulesError: context.rulesError } : {}),
     project: {
       name: context.name ?? null,
       description: context.description ?? null,

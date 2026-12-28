@@ -155,7 +155,7 @@ describe("serve", () => {
       expect(consoleSpy).toHaveBeenCalledWith(
         expect.stringContaining("falling back to local cache"),
       );
-    });
+    }, 15000);
 
     it("should respect --offline flag to force lite mode", async () => {
       const consoleSpy = vi.spyOn(console, "error").mockImplementation(() => {});

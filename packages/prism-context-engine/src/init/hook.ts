@@ -11,7 +11,7 @@ export const HOOK_COMMAND =
 
 /** PreToolUse must match every edit tool whose proposed content the engine
  *  can reconstruct (see extractProposedContent in commands/check.ts). */
-export const CLAUDE_PRE_MATCHER = "Write|Edit|MultiEdit|NotebookEdit";
+export const CLAUDE_PRE_MATCHER = "Write|Edit|MultiEdit";
 /** PostToolUse keeps the original, demo-verified matcher byte-identical. */
 export const CLAUDE_POST_MATCHER = "Write|Edit";
 
